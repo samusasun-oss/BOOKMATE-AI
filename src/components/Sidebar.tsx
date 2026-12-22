@@ -13,12 +13,16 @@ import {
   X,
 } from 'lucide-react';
 import { NavPage, User } from '../types';
+import { AiHealthState } from '../utils/apiClient';
 import { Avatar } from './Avatar';
+import { AiConnectionStatus } from './AiConnectionStatus';
 
 interface SidebarProps {
   activePage: NavPage;
   onSelectPage: (page: NavPage) => void;
   user: User;
+  aiHealth: AiHealthState;
+  onRecheckAiHealth: () => void;
   mobileOpen: boolean;
   onOpenMobile: () => void;
   onCloseMobile: () => void;
@@ -40,6 +44,8 @@ export function Sidebar({
   activePage,
   onSelectPage,
   user,
+  aiHealth,
+  onRecheckAiHealth,
   mobileOpen,
   onOpenMobile,
   onCloseMobile,
@@ -146,8 +152,13 @@ export function Sidebar({
           </nav>
         </div>
 
-        {/* Student Profile Footer */}
-        <div className="p-4 border-t border-light-outline-variant">
+        {/* AI Connection Status & Student Profile Footer */}
+        <div className="p-4 border-t border-light-outline-variant flex flex-col gap-3">
+          <AiConnectionStatus
+            health={aiHealth}
+            onRecheck={onRecheckAiHealth}
+            variant="sidebar"
+          />
           <button
             type="button"
             onClick={() => handleNavigate('settings')}

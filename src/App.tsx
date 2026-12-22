@@ -23,6 +23,7 @@ import {
   getTodayISO,
   normalizeBookKey,
 } from './utils/readingStats';
+import { AiHealthState, checkAiHealth } from './utils/apiClient';
 import { Sidebar } from './components/Sidebar';
 import { BookDetailModal } from './components/BookDetailModal';
 import { BookFormModal, BookFormValues } from './components/BookFormModal';
@@ -72,8 +73,42 @@ export default function App() {
   const [similarTargetBook, setSimilarTargetBook] = useState<Book | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
 
+  const [aiHealth, setAiHealth] = useState<AiHealthState>({
+    status: 'checking',
+    model: 'gemini-helium',
+    checkedAt: null,
+    message: 'Gemini API bağlantısı kontrol ediliyor...',
+  });
+  const healthCheckInitializedRef = useRef(false);
+
   const [toast, setToast] = useState<{ message: string; variant: 'default' | 'error' } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  const runAiHealthCheck = async (isManual = false) => {
+    setAiHealth((prev) => ({
+      ...prev,
+      status: 'checking',
+      message: 'Gemini API bağlantısı kontrol ediliyor...',
+    }));
+    const result = await checkAiHealth();
+    setAiHealth(result);
+    if (isManual) {
+      if (result.status === 'connected') {
+        showToast('Yapay zekâ bağlantısı doğrulandı!');
+      } else if (result.status === 'not_configured') {
+        showToast('EVREN_API_KEY sunucuda tanımlı değil.', 'error');
+      } else {
+        showToast(result.message, 'error');
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (healthCheckInitializedRef.current) return;
+    healthCheckInitializedRef.current = true;
+    void runAiHealthCheck(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     saveAppState(state);
@@ -664,6 +699,8 @@ export default function App() {
         activePage={activePage}
         onSelectPage={setActivePage}
         user={state.user}
+        aiHealth={aiHealth}
+        onRecheckAiHealth={() => void runAiHealthCheck(true)}
         mobileOpen={mobileMenuOpen}
         onOpenMobile={() => setMobileMenuOpen(true)}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -676,6 +713,8 @@ export default function App() {
             books={state.books}
             goals={state.goals}
             stats={stats}
+            aiHealth={aiHealth}
+            onRecheckAiHealth={() => void runAiHealthCheck(true)}
             onNavigate={setActivePage}
             onAddFivePages={handleAddFivePages}
             onSelectBook={(book) => setSelectedBookId(book.id)}

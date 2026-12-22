@@ -13,6 +13,7 @@ import {
 import { AIRecommendationItem, Book, User } from '../types';
 import { ALL_GENRES } from '../data/initialData';
 import { normalizeBookKey } from '../utils/readingStats';
+import { postJson } from '../utils/apiClient';
 import { BookCover } from '../components/BookCover';
 
 interface AIRecommendationsPageProps {
@@ -118,10 +119,9 @@ export function AIRecommendationsPage({
       }
 
       try {
-        const response = await fetch('/api/ai/recommendations', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        const data = await postJson<{ recommendations?: ApiRecommendation[] }>(
+          '/api/ai/recommendations',
+          {
             genres: selectedGenres,
             favoriteAuthors: splitCommaList(favoriteAuthorsInput),
             ageRange,
@@ -132,18 +132,12 @@ export function AIRecommendationsPage({
             readingPurpose,
             similarTo,
             libraryTitles: books.filter((b) => b.inLibrary).map((b) => b.title),
-          }),
-        });
-
-        const data = await response.json();
-        if (!response.ok) {
-          throw new Error(data.error || 'Öneriler oluşturulamadı.');
-        }
+          }
+        );
 
         const tones: Book['coverTone'][] = ['indigo', 'purple', 'navy', 'emerald', 'amber'];
-        const items: AIRecommendationItem[] = (
-          (data.recommendations ?? []) as ApiRecommendation[]
-        ).map((r, idx) => ({
+        const rawList = Array.isArray(data.recommendations) ? data.recommendations : [];
+        const items: AIRecommendationItem[] = rawList.map((r, idx) => ({
           id: `ai-rec-${Date.now()}-${idx}`,
           title: r.title,
           author: r.author,

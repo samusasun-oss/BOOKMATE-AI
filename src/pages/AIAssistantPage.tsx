@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { Bot, Send, Sparkles, Loader2, Trash2, AlertCircle } from 'lucide-react';
 import { Book, ChatMessage, ReadingGoal, User } from '../types';
 import { ComputedReadingStats, calculateBookProgress } from '../utils/readingStats';
+import { postJson } from '../utils/apiClient';
 
 interface AIAssistantPageProps {
   user: User;
@@ -81,45 +82,41 @@ export function AIAssistantPage({
         .filter((b) => b.status === 'completed')
         .map((b) => `${b.title} (${b.author})`);
 
-      const response = await fetch('/api/ai/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: [...messages, userMsg].map((m) => ({ role: m.role, text: m.text })),
-          context: {
-            userName: user.firstName,
-            age: user.age,
-            grade: user.grade,
-            favoriteGenres: user.favoriteGenres,
-            favoriteAuthors: user.favoriteAuthors,
-            currentlyReading,
-            wantToRead,
-            completedBooks,
-            stats: {
-              dailyPages: stats.dailyPages,
-              weeklyPages: stats.weeklyPages,
-              monthlyPages: stats.monthlyPages,
-              totalPages: stats.totalPagesRead,
-              streakDays: stats.streakDays,
-              avgDailyMinutes: stats.avgDailyMinutes,
-              dailyGoal: goals.dailyPageGoal,
-              weeklyGoal: goals.weeklyPageGoal,
-              monthlyBookGoal: goals.monthlyBookGoal,
-              completedThisMonth: stats.completedThisMonth,
-            },
+      const data = await postJson<{ reply?: string }>('/api/ai/chat', {
+        messages: [...messages, userMsg].map((m) => ({ role: m.role, text: m.text })),
+        context: {
+          userName: user.firstName,
+          age: user.age,
+          grade: user.grade,
+          favoriteGenres: user.favoriteGenres,
+          favoriteAuthors: user.favoriteAuthors,
+          currentlyReading,
+          wantToRead,
+          completedBooks,
+          stats: {
+            dailyPages: stats.dailyPages,
+            weeklyPages: stats.weeklyPages,
+            monthlyPages: stats.monthlyPages,
+            totalPages: stats.totalPagesRead,
+            streakDays: stats.streakDays,
+            avgDailyMinutes: stats.avgDailyMinutes,
+            dailyGoal: goals.dailyPageGoal,
+            weeklyGoal: goals.weeklyPageGoal,
+            monthlyBookGoal: goals.monthlyBookGoal,
+            completedThisMonth: stats.completedThisMonth,
           },
-        }),
+        },
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'BookMate AI yanıt veremedi.');
+      const replyText = typeof data.reply === 'string' ? data.reply.trim() : '';
+      if (!replyText) {
+        throw new Error('BookMate AI boş bir yanıt döndürdü. Lütfen tekrar deneyin.');
       }
 
       onSendMessage({
         id: `ai-${Date.now()}`,
         role: 'assistant',
-        text: data.reply,
+        text: replyText,
         timestamp: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }),
       });
     } catch (err) {

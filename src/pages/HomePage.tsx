@@ -26,13 +26,17 @@ import {
   calculateBookProgress,
   formatTurkishTodayDisplay,
 } from '../utils/readingStats';
+import { AiHealthState } from '../utils/apiClient';
 import { BookCover } from '../components/BookCover';
+import { AiConnectionStatus } from '../components/AiConnectionStatus';
 
 interface HomePageProps {
   user: User;
   books: Book[];
   goals: ReadingGoal;
   stats: ComputedReadingStats;
+  aiHealth: AiHealthState;
+  onRecheckAiHealth: () => void;
   onNavigate: (page: NavPage) => void;
   onAddFivePages: () => void;
   onSelectBook: (book: Book) => void;
@@ -59,6 +63,8 @@ export function HomePage({
   books,
   goals,
   stats,
+  aiHealth,
+  onRecheckAiHealth,
   onNavigate,
   onAddFivePages,
   onSelectBook,
@@ -113,6 +119,13 @@ export function HomePage({
           </button>
         </div>
       </section>
+
+      {/* Live AI Connection Status */}
+      <AiConnectionStatus
+        health={aiHealth}
+        onRecheck={onRecheckAiHealth}
+        variant="dashboard"
+      />
 
       {/* Statistics Cards (4 Cards - 100% derived from saved application data) */}
       <section
