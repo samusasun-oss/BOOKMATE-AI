@@ -1,0 +1,6 @@
+{
+  "name": "BOOKMATE AI",
+  "description": "Öğrenciler için kişiselleştirilmiş kitap önerileri, okuma takibi, hedefler ve yapay zekâ destekli akıllı okuma asistanı.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
