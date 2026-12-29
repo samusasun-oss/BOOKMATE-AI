@@ -27,19 +27,22 @@ const KEY_OPTIONS: Array<{
     id: 'auto',
     label: 'Otomatik',
     shortLabel: 'Oto',
-    description: 'EVREN_API_KEY tanımlıysa onu, değilse GEMINI_API_KEY değişkenini kullanır.',
+    description:
+      'Önce EVREN_API_KEY denenir; eksik veya 401 geçersiz ise otomatik olarak GEMINI_API_KEY yedek anahtarı kullanılır.',
   },
   {
     id: 'GEMINI_API_KEY',
     label: 'GEMINI_API_KEY',
     shortLabel: 'GEMINI',
-    description: 'Sunucudaki GEMINI_API_KEY ortam değişkeni üzerinden bağlanır.',
+    description:
+      'Öncelikle sunucudaki GEMINI_API_KEY değişkenini kullanır (401 durumunda EVREN_API_KEY yedeğini dener).',
   },
   {
     id: 'EVREN_API_KEY',
     label: 'EVREN_API_KEY',
     shortLabel: 'EVREN',
-    description: 'Sunucudaki EVREN_API_KEY ortam değişkeni üzerinden bağlanır.',
+    description:
+      'Öncelikle sunucudaki EVREN_API_KEY değişkenini kullanır (401 durumunda GEMINI_API_KEY yedeğini dener).',
   },
 ];
 
@@ -57,6 +60,7 @@ function formatCheckedTime(iso: string | null): string {
 function getStatusPresentation(status: AiHealthState['status']): {
   dotClass: string;
   label: string;
+  compactLabel: string;
   textClass: string;
 } {
   switch (status) {
@@ -64,26 +68,43 @@ function getStatusPresentation(status: AiHealthState['status']): {
       return {
         dotClass: 'bg-emerald-500',
         label: 'Yapay Zekâ Bağlı',
+        compactLabel: 'Yapay Zekâ Bağlı',
         textClass: 'text-on-success-container',
       };
     case 'checking':
       return {
         dotClass: 'bg-amber-400 animate-pulse',
         label: 'Bağlantı Kontrol Ediliyor',
+        compactLabel: 'Kontrol Ediliyor',
         textClass: 'text-on-warning-container',
       };
     case 'not_configured':
       return {
         dotClass: 'bg-slate-400',
         label: 'API Key Tanımlanmamış',
+        compactLabel: 'API Key Yok',
         textClass: 'text-light-on-surface-variant',
       };
     case 'unauthorized':
+      return {
+        dotClass: 'bg-red-500',
+        label: 'Bağlantı Yok · Geçersiz API Anahtarı',
+        compactLabel: 'Geçersiz API Key',
+        textClass: 'text-error',
+      };
+    case 'model_not_found':
+      return {
+        dotClass: 'bg-red-500',
+        label: 'Bağlantı Yok · Model Bulunamadı (404)',
+        compactLabel: 'Model Bulunamadı',
+        textClass: 'text-error',
+      };
     case 'error':
     default:
       return {
         dotClass: 'bg-red-500',
         label: 'Yapay Zekâ Bağlantısı Yok',
+        compactLabel: 'Bağlantı Yok',
         textClass: 'text-error',
       };
   }
@@ -164,7 +185,14 @@ export function AiConnectionStatus({
   const formattedTime = formatCheckedTime(health.checkedAt);
   const activeKeyLabel =
     health.activeKeySource ??
-    (apiKeySource === 'auto' ? 'Otomatik' : apiKeySource);
+    (apiKeySource === 'auto' ? 'Tanımlı değil' : apiKeySource);
+
+  const detailMessage =
+    health.status === 'connected'
+      ? health.fallbackNotice
+      : health.status !== 'checking'
+      ? health.message
+      : undefined;
 
   if (variant === 'sidebar') {
     return (
@@ -179,7 +207,7 @@ export function AiConnectionStatus({
               aria-hidden="true"
             />
             <span className={`font-label text-label-sm truncate ${presentation.textClass}`}>
-              {presentation.label}
+              {presentation.compactLabel}
             </span>
           </div>
           <button
@@ -212,13 +240,20 @@ export function AiConnectionStatus({
 
         <div className="flex flex-col gap-0.5 text-[11px] text-light-on-surface-variant font-label">
           <span className="truncate">Model: {health.model}</span>
-          <span className="truncate">Aktif: {activeKeyLabel}</span>
+          <span className="truncate">Aktif API Key: {activeKeyLabel}</span>
           <span className="tabular-nums truncate">Son kontrol: {formattedTime}</span>
         </div>
 
-        {health.status !== 'connected' && health.status !== 'checking' && health.message && (
-          <p className="text-[11px] leading-snug text-light-on-surface-variant line-clamp-2">
-            {health.message}
+        {detailMessage && (
+          <p
+            className={`text-[11px] leading-snug line-clamp-3 ${
+              health.status === 'connected'
+                ? 'text-on-warning-container'
+                : 'text-light-on-surface-variant'
+            }`}
+            title={detailMessage}
+          >
+            {detailMessage}
           </p>
         )}
       </div>
@@ -242,9 +277,9 @@ export function AiConnectionStatus({
                 Yapay Zekâ Bağlantısı ve API Anahtarı Seçimi
               </h2>
               <p className="font-body text-body-md text-light-on-surface-variant mt-0.5">
-                Sunucuda tanımlı <code className="font-label text-light-on-surface">GEMINI_API_KEY</code> ve{' '}
-                <code className="font-label text-light-on-surface">EVREN_API_KEY</code> ortam değişkenleri arasından
-                kullanmak istediğini seç. Anahtar değerleri yalnızca sunucuda tutulur.
+                Sunucuda tanımlı <code className="font-label text-light-on-surface">EVREN_API_KEY</code> ve{' '}
+                <code className="font-label text-light-on-surface">GEMINI_API_KEY</code> ortam değişkenleri arasından
+                kullanmak istediğini seç. Öncelikli anahtar 401 hatası verirse yedek anahtar kontrollü olarak denenir.
               </p>
             </div>
           </div>
@@ -277,14 +312,20 @@ export function AiConnectionStatus({
               · Model: <span className="text-light-on-surface">{health.model}</span>
             </span>
             <span className="font-label text-label-sm text-light-on-surface-variant">
-              · Aktif Anahtar: <span className="text-light-on-surface">{activeKeyLabel}</span>
+              · Aktif API Key: <span className="text-light-on-surface">{activeKeyLabel}</span>
             </span>
             <span className="font-label text-label-sm text-light-on-surface-variant tabular-nums">
               · Son kontrol: {formattedTime}
             </span>
           </div>
           {health.message && (
-            <p className="font-body text-body-md text-light-on-surface-variant">
+            <p
+              className={`font-body text-body-md ${
+                health.status === 'connected' && health.fallbackUsed
+                  ? 'text-on-warning-container'
+                  : 'text-light-on-surface-variant'
+              }`}
+            >
               {health.message}
             </p>
           )}
@@ -336,7 +377,7 @@ export function AiConnectionStatus({
                 <div className="pt-1">
                   {opt.id === 'auto' ? (
                     <span className="font-label text-label-sm text-light-on-surface-variant">
-                      Öncelik: EVREN → GEMINI
+                      Öncelik: EVREN → GEMINI (401 yedeği)
                     </span>
                   ) : isDefined === undefined ? (
                     <span className="font-label text-label-sm text-light-on-surface-variant">
@@ -382,15 +423,21 @@ export function AiConnectionStatus({
               · Model: <span className="text-light-on-surface">{health.model}</span>
             </span>
             <span className="font-label text-label-sm text-light-on-surface-variant">
-              · Aktif: <span className="text-light-on-surface">{activeKeyLabel}</span>
+              · Aktif API Key: <span className="text-light-on-surface">{activeKeyLabel}</span>
             </span>
             <span className="font-label text-label-sm text-light-on-surface-variant tabular-nums">
               · Son kontrol: {formattedTime}
             </span>
           </div>
-          {health.status !== 'connected' && health.status !== 'checking' && health.message && (
-            <p className="font-body text-body-md text-light-on-surface-variant text-pretty">
-              {health.message}
+          {detailMessage && (
+            <p
+              className={`font-body text-body-md text-pretty ${
+                health.status === 'connected'
+                  ? 'text-on-warning-container'
+                  : 'text-light-on-surface-variant'
+              }`}
+            >
+              {detailMessage}
             </p>
           )}
         </div>

@@ -2,15 +2,18 @@ import {
   ApiKeySource,
   AvailableKeyFlags,
   ConcreteApiKeyName,
+  DEFAULT_GEMINI_MODEL,
+  ResolvedApiKey,
   getAvailableKeyFlags,
   getGeminiModel,
   getGenerateContentEndpoint,
   getMissingKeyMessage,
   normalizeApiKeySource,
-  resolveGeminiApiKey,
+  resolveApiKeyCandidates,
 } from './geminiConfig.js';
 
 export {
+  DEFAULT_GEMINI_MODEL,
   getGeminiModel,
   getAvailableKeyFlags,
   normalizeApiKeySource,
@@ -22,7 +25,12 @@ export interface ServiceResponse {
   body: Record<string, unknown>;
 }
 
-export type AiHealthStatus = 'connected' | 'not_configured' | 'unauthorized' | 'error';
+export type AiHealthStatus =
+  | 'connected'
+  | 'not_configured'
+  | 'unauthorized'
+  | 'model_not_found'
+  | 'error';
 
 interface GeminiPart {
   text: string;
@@ -88,7 +96,7 @@ function sanitizeUpstreamMessage(raw: string): string {
     .replace(/(?:api[_-]?key|x-goog-api-key)\s*[:=]\s*\S+/gi, '[GİZLİ_ANAHTAR]')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 320);
+    .slice(0, 360);
 }
 
 function safeParseJsonText(rawText: string, contentType: string): {
@@ -154,8 +162,8 @@ function buildHttpErrorResponse(
       status: 401,
       body: {
         error: detail
-          ? `Yetkilendirme hatası (401 - ${activeKeyName}): ${detail}`
-          : `Yetkilendirme hatası (401). Lütfen sunucudaki ${activeKeyName} ortam değişkenini kontrol edin.`,
+          ? `Geçersiz API anahtarı (401 - ${activeKeyName}): ${detail}`
+          : `Geçersiz API anahtarı (401). Lütfen sunucudaki ${activeKeyName} ortam değişkenini kontrol edin.`,
         detail: detail || undefined,
         code: 'UNAUTHORIZED',
       },
@@ -181,7 +189,7 @@ function buildHttpErrorResponse(
       body: {
         error: detail
           ? `Model veya endpoint bulunamadı (404 - ${model}): ${detail}`
-          : `Model veya endpoint bulunamadı (404). Kullanılan model (${model}) bu hesap veya sürümde desteklenmiyor olabilir.`,
+          : `Model veya endpoint bulunamadı (404). "${model}" modeli bu API anahtarı veya sürümde kullanılamıyor; GEMINI_MODEL=${DEFAULT_GEMINI_MODEL} kullanmayı deneyin.`,
         detail: detail || undefined,
         code: 'MODEL_NOT_FOUND',
       },
@@ -193,8 +201,8 @@ function buildHttpErrorResponse(
       status: 429,
       body: {
         error: detail
-          ? `İstek limiti aşıldı (429): ${detail}`
-          : 'İstek limiti aşıldı (429). Lütfen kısa bir süre bekleyip tekrar deneyin veya diğer API anahtarını seçin.',
+          ? `İstek limiti aşıldı (429 - ${activeKeyName}): ${detail}`
+          : 'İstek limiti aşıldı (429). Lütfen kısa bir süre bekleyip tekrar deneyin.',
         detail: detail || undefined,
         code: 'RATE_LIMITED',
       },
@@ -228,19 +236,18 @@ function buildHttpErrorResponse(
 }
 
 /**
- * Sends a clean, schema-compliant POST request to Gemini v1beta generateContent.
- * Reads response.text() first, checks HTTP status and Content-Type, and never crashes on HTML/text.
+ * Sends a single schema-compliant POST request to Gemini v1beta generateContent.
+ * Always reads response.text() first, checks HTTP status & Content-Type, and never crashes on HTML/text.
  */
-async function callGeminiGenerateContent(params: {
-  apiKey: string;
-  activeSource: ConcreteApiKeyName;
+async function callGeminiSingleAttempt(params: {
+  candidate: ResolvedApiKey;
   model: string;
   requestBody: GenerateContentRequestBody;
 }): Promise<
-  | { ok: true; text: string; finishReason?: string }
-  | { ok: false; errorResponse: ServiceResponse }
+  | { ok: true; text: string; finishReason?: string; activeSource: ConcreteApiKeyName }
+  | { ok: false; errorResponse: ServiceResponse; activeSource: ConcreteApiKeyName }
 > {
-  const { apiKey, activeSource, model, requestBody } = params;
+  const { candidate, model, requestBody } = params;
   const endpoint = getGenerateContentEndpoint(model);
 
   let response: Response;
@@ -250,7 +257,7 @@ async function callGeminiGenerateContent(params: {
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'x-goog-api-key': apiKey,
+        'x-goog-api-key': candidate.apiKey,
       },
       body: JSON.stringify(requestBody),
     });
@@ -258,6 +265,7 @@ async function callGeminiGenerateContent(params: {
     const rawMsg = err instanceof Error ? sanitizeUpstreamMessage(err.message) : '';
     return {
       ok: false,
+      activeSource: candidate.activeSource,
       errorResponse: {
         status: 500,
         body: {
@@ -276,6 +284,7 @@ async function callGeminiGenerateContent(params: {
   } catch {
     return {
       ok: false,
+      activeSource: candidate.activeSource,
       errorResponse: {
         status: 500,
         body: {
@@ -292,11 +301,12 @@ async function callGeminiGenerateContent(params: {
   if (!response.ok) {
     return {
       ok: false,
+      activeSource: candidate.activeSource,
       errorResponse: buildHttpErrorResponse(
         response.status,
         rawText,
         parsed.isJson ? parsed.data : null,
-        activeSource,
+        candidate.activeSource,
         model
       ),
     };
@@ -305,6 +315,7 @@ async function callGeminiGenerateContent(params: {
   if (!parsed.isJson || !parsed.data || typeof parsed.data !== 'object') {
     return {
       ok: false,
+      activeSource: candidate.activeSource,
       errorResponse: {
         status: 502,
         body: {
@@ -317,8 +328,8 @@ async function callGeminiGenerateContent(params: {
   }
 
   const payload = parsed.data as GeminiApiSuccessPayload;
-  const candidate = payload.candidates?.[0];
-  const parts = candidate?.content?.parts ?? [];
+  const candidateObj = payload.candidates?.[0];
+  const parts = candidateObj?.content?.parts ?? [];
 
   // Filter out any internal thinking parts (thought: true) and collect visible text parts.
   const visibleText = parts
@@ -329,7 +340,7 @@ async function callGeminiGenerateContent(params: {
 
   if (!visibleText) {
     const blockReason = payload.promptFeedback?.blockReason;
-    const finishReason = candidate?.finishReason;
+    const finishReason = candidateObj?.finishReason;
     const reasonNote = blockReason
       ? ` (Engelleme nedeni: ${blockReason})`
       : finishReason && finishReason !== 'STOP'
@@ -338,6 +349,7 @@ async function callGeminiGenerateContent(params: {
 
     return {
       ok: false,
+      activeSource: candidate.activeSource,
       errorResponse: {
         status: 502,
         body: {
@@ -351,7 +363,111 @@ async function callGeminiGenerateContent(params: {
   return {
     ok: true,
     text: visibleText,
-    finishReason: candidate?.finishReason,
+    finishReason: candidateObj?.finishReason,
+    activeSource: candidate.activeSource,
+  };
+}
+
+/**
+ * Executes a Gemini generateContent call using the ordered key candidates.
+ *
+ * Controlled fallback rule:
+ * - Tries the primary key first (in 'auto' mode: EVREN_API_KEY, then GEMINI_API_KEY).
+ * - NEVER silently treats an invalid key as healthy.
+ * - On HTTP 401 (UNAUTHORIZED), if a secondary key is configured, performs a controlled
+ *   fallback attempt with the secondary key.
+ * - If the fallback succeeds, returns the working key name + an explicit fallbackNotice.
+ * - If both keys fail, combines both real error messages so nothing is hidden.
+ */
+async function callGeminiWithControlledFallback(params: {
+  candidates: ResolvedApiKey[];
+  model: string;
+  requestBody: GenerateContentRequestBody;
+}): Promise<
+  | {
+      ok: true;
+      text: string;
+      finishReason?: string;
+      activeSource: ConcreteApiKeyName;
+      fallbackUsed: boolean;
+      fallbackNotice?: string;
+    }
+  | {
+      ok: false;
+      errorResponse: ServiceResponse;
+      activeSource: ConcreteApiKeyName;
+      fallbackUsed: boolean;
+    }
+> {
+  const { candidates, model, requestBody } = params;
+  const primary = candidates[0];
+  const secondary = candidates[1];
+
+  const firstAttempt = await callGeminiSingleAttempt({
+    candidate: primary,
+    model,
+    requestBody,
+  });
+
+  if (firstAttempt.ok) {
+    return {
+      ok: true,
+      text: firstAttempt.text,
+      finishReason: firstAttempt.finishReason,
+      activeSource: firstAttempt.activeSource,
+      fallbackUsed: false,
+    };
+  }
+
+  // Only attempt controlled fallback on HTTP 401 (invalid API key) when a second key is available.
+  if (firstAttempt.errorResponse.status === 401 && secondary) {
+    const secondAttempt = await callGeminiSingleAttempt({
+      candidate: secondary,
+      model,
+      requestBody,
+    });
+
+    if (secondAttempt.ok) {
+      return {
+        ok: true,
+        text: secondAttempt.text,
+        finishReason: secondAttempt.finishReason,
+        activeSource: secondAttempt.activeSource,
+        fallbackUsed: true,
+        fallbackNotice: `${primary.activeSource} geçersiz (401); yedek anahtar ${secondary.activeSource} ile bağlantı sağlandı.`,
+      };
+    }
+
+    const firstMsg =
+      typeof firstAttempt.errorResponse.body.error === 'string'
+        ? firstAttempt.errorResponse.body.error
+        : `${primary.activeSource} yetkilendirme hatası (401).`;
+    const secondMsg =
+      typeof secondAttempt.errorResponse.body.error === 'string'
+        ? secondAttempt.errorResponse.body.error
+        : `${secondary.activeSource} bağlantı hatası (${secondAttempt.errorResponse.status}).`;
+
+    return {
+      ok: false,
+      activeSource: secondary.activeSource,
+      fallbackUsed: true,
+      errorResponse: {
+        status: secondAttempt.errorResponse.status,
+        body: {
+          error: `${firstMsg} | Yedek anahtar (${secondary.activeSource}) da başarısız oldu: ${secondMsg}`,
+          code: secondAttempt.errorResponse.body.code ?? 'FALLBACK_FAILED',
+          primaryError: firstMsg,
+          fallbackError: secondMsg,
+        },
+      },
+    };
+  }
+
+  return {
+    ok: false,
+    activeSource: firstAttempt.activeSource,
+    fallbackUsed: false,
+    errorResponse: firstAttempt.errorResponse,
   };
 }
 
@@ -372,7 +488,6 @@ function buildNormalizedChatContents(
 
     const geminiRole: 'user' | 'model' = msg.role === 'user' ? 'user' : 'model';
 
-    // Gemini generateContent expects the conversation to begin with a 'user' turn.
     if (mapped.length === 0 && geminiRole !== 'user') {
       continue;
     }
@@ -411,6 +526,16 @@ function sanitizeStringArray(value: unknown, maxItems = 15, maxLen = 80): string
     .slice(0, maxItems);
 }
 
+function mapErrorStatusToHealthStatus(httpStatus: number, code?: unknown): AiHealthStatus {
+  if (httpStatus === 401 || httpStatus === 403 || code === 'UNAUTHORIZED' || code === 'FORBIDDEN') {
+    return 'unauthorized';
+  }
+  if (httpStatus === 404 || code === 'MODEL_NOT_FOUND') {
+    return 'model_not_found';
+  }
+  return 'error';
+}
+
 export async function handleAiHealthCheck(
   requestedSourceRaw?: unknown
 ): Promise<ServiceResponse> {
@@ -418,9 +543,9 @@ export async function handleAiHealthCheck(
   const availableKeys = getAvailableKeyFlags();
   const model = getGeminiModel();
   const checkedAt = new Date().toISOString();
-  const resolved = resolveGeminiApiKey(selectedKeySource);
+  const candidates = resolveApiKeyCandidates(selectedKeySource);
 
-  if (!resolved) {
+  if (candidates.length === 0) {
     return {
       status: 200,
       body: {
@@ -430,14 +555,14 @@ export async function handleAiHealthCheck(
         selectedKeySource,
         activeKeySource: null,
         availableKeys,
+        fallbackUsed: false,
         message: getMissingKeyMessage(selectedKeySource),
       },
     };
   }
 
-  const callResult = await callGeminiGenerateContent({
-    apiKey: resolved.apiKey,
-    activeSource: resolved.activeSource,
+  const callResult = await callGeminiWithControlledFallback({
+    candidates,
     model,
     requestBody: {
       contents: [
@@ -455,17 +580,20 @@ export async function handleAiHealthCheck(
 
   if (!callResult.ok) {
     const errRes = callResult.errorResponse;
-    const isUnauthorized = errRes.status === 401 || errRes.status === 403;
+    const healthStatus = mapErrorStatusToHealthStatus(errRes.status, errRes.body.code);
+
     return {
       status: errRes.status,
       body: {
-        status: (isUnauthorized ? 'unauthorized' : 'error') as AiHealthStatus,
+        status: healthStatus,
         model,
         checkedAt,
         selectedKeySource,
-        activeKeySource: resolved.activeSource,
+        activeKeySource: callResult.activeSource,
         availableKeys,
+        fallbackUsed: callResult.fallbackUsed,
         httpStatus: errRes.status,
+        errorCode: typeof errRes.body.code === 'string' ? errRes.body.code : undefined,
         message:
           typeof errRes.body.error === 'string'
             ? errRes.body.error
@@ -481,10 +609,14 @@ export async function handleAiHealthCheck(
       model,
       checkedAt,
       selectedKeySource,
-      activeKeySource: resolved.activeSource,
+      activeKeySource: callResult.activeSource,
       availableKeys,
+      fallbackUsed: callResult.fallbackUsed,
+      fallbackNotice: callResult.fallbackNotice,
       httpStatus: 200,
-      message: `Gemini API bağlantısı ${resolved.activeSource} ile doğrulandı.`,
+      message:
+        callResult.fallbackNotice ??
+        `Gemini API bağlantısı ${callResult.activeSource} ile doğrulandı.`,
     },
   };
 }
@@ -509,8 +641,8 @@ export async function handleChatRequest(rawBody: unknown): Promise<ServiceRespon
   }
 
   const keySource = normalizeApiKeySource((rawBody as { keySource?: unknown }).keySource);
-  const resolved = resolveGeminiApiKey(keySource);
-  if (!resolved) {
+  const candidates = resolveApiKeyCandidates(keySource);
+  if (candidates.length === 0) {
     return {
       status: 503,
       body: {
@@ -615,9 +747,8 @@ ${readingList || '- Şu an aktif kitap yok.'}
 Yanıt verirken bu gerçek verilerden yararlan; gerektiğinde kısa maddeler kullan ve konuşmayı doğal bir şekilde sürdür.`;
 
   const model = getGeminiModel();
-  const callResult = await callGeminiGenerateContent({
-    apiKey: resolved.apiKey,
-    activeSource: resolved.activeSource,
+  const callResult = await callGeminiWithControlledFallback({
+    candidates,
     model,
     requestBody: {
       systemInstruction: {
@@ -640,7 +771,9 @@ Yanıt verirken bu gerçek verilerden yararlan; gerektiğinde kısa maddeler kul
     body: {
       reply: callResult.text,
       model,
-      usedKeySource: resolved.activeSource,
+      usedKeySource: callResult.activeSource,
+      fallbackUsed: callResult.fallbackUsed,
+      fallbackNotice: callResult.fallbackNotice,
     },
   };
 }
@@ -703,8 +836,8 @@ export async function handleRecommendationsRequest(
   }
 
   const keySource = normalizeApiKeySource((rawBody as { keySource?: unknown }).keySource);
-  const resolved = resolveGeminiApiKey(keySource);
-  if (!resolved) {
+  const candidates = resolveApiKeyCandidates(keySource);
+  if (candidates.length === 0) {
     return {
       status: 503,
       body: {
@@ -781,9 +914,8 @@ export async function handleRecommendationsRequest(
   ].filter(Boolean);
 
   const model = getGeminiModel();
-  const callResult = await callGeminiGenerateContent({
-    apiKey: resolved.apiKey,
-    activeSource: resolved.activeSource,
+  const callResult = await callGeminiWithControlledFallback({
+    candidates,
     model,
     requestBody: {
       systemInstruction: {
@@ -842,7 +974,9 @@ export async function handleRecommendationsRequest(
     body: {
       recommendations: parsed,
       model,
-      usedKeySource: resolved.activeSource,
+      usedKeySource: callResult.activeSource,
+      fallbackUsed: callResult.fallbackUsed,
+      fallbackNotice: callResult.fallbackNotice,
     },
   };
 }

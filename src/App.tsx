@@ -26,6 +26,7 @@ import {
 import {
   AiHealthState,
   ApiKeySource,
+  DEFAULT_AI_MODEL,
   checkAiHealth,
   loadSelectedApiKeySource,
   saveSelectedApiKeySource,
@@ -82,7 +83,7 @@ export default function App() {
   const [apiKeySource, setApiKeySource] = useState<ApiKeySource>(loadSelectedApiKeySource);
   const [aiHealth, setAiHealth] = useState<AiHealthState>(() => ({
     status: 'checking',
-    model: 'gemini-2.5-flash',
+    model: DEFAULT_AI_MODEL,
     checkedAt: null,
     message: 'Gemini API bağlantısı kontrol ediliyor...',
     selectedKeySource: loadSelectedApiKeySource(),

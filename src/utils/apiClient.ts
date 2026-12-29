@@ -1,3 +1,5 @@
+export const DEFAULT_AI_MODEL = 'gemini-3.5-flash-lite';
+
 export class ApiRequestError extends Error {
   status: number;
   code?: string;
@@ -15,6 +17,7 @@ export type AiConnectionStatusType =
   | 'connected'
   | 'not_configured'
   | 'unauthorized'
+  | 'model_not_found'
   | 'error';
 
 export type ConcreteApiKeyName = 'EVREN_API_KEY' | 'GEMINI_API_KEY';
@@ -33,6 +36,9 @@ export interface AiHealthState {
   selectedKeySource: ApiKeySource;
   activeKeySource: ConcreteApiKeyName | null;
   availableKeys: AvailableKeyFlags | null;
+  fallbackUsed?: boolean;
+  fallbackNotice?: string;
+  errorCode?: string;
 }
 
 const KEY_SOURCE_STORAGE_KEY = 'bookmate_ai_key_source_v1';
@@ -62,13 +68,13 @@ function getFallbackStatusMessage(status: number, isNonJson: boolean): string {
     case 400:
       return 'Geçersiz API isteği (400). Lütfen gönderilen parametreleri kontrol edip tekrar deneyin.';
     case 401:
-      return 'Yetkilendirme hatası (401). Sunucudaki EVREN_API_KEY veya GEMINI_API_KEY ortam değişkenini kontrol edin.';
+      return 'Geçersiz API anahtarı (401). Sunucudaki EVREN_API_KEY veya GEMINI_API_KEY ortam değişkenini kontrol edin.';
     case 403:
       return 'API erişim izni yok (403). Seçili API anahtarınızın yetkili ve aktif olduğundan emin olun.';
     case 404:
       return isNonJson
         ? 'API uç noktası bulunamadı (404). Vercel dağıtımında /api/* sunucu fonksiyonlarının yüklendiğinden emin olun.'
-        : 'Model veya endpoint bulunamadı (404). GEMINI_MODEL değerini kontrol edin.';
+        : `Model veya endpoint bulunamadı (404). GEMINI_MODEL=${DEFAULT_AI_MODEL} kullanıldığından emin olun.`;
     case 405:
       return 'Bu API uç noktası gönderilen HTTP metodunu kabul etmiyor (405).';
     case 429:
@@ -189,12 +195,13 @@ export async function checkAiHealth(
   } catch {
     return {
       status: 'error',
-      model: 'gemini-2.5-flash',
+      model: DEFAULT_AI_MODEL,
       checkedAt: fallbackCheckedAt,
       message: 'Bağlantı testi sunucusuna ulaşılamadı. İnternet bağlantınızı kontrol edin.',
       selectedKeySource: keySource,
       activeKeySource: null,
       availableKeys: null,
+      fallbackUsed: false,
     };
   }
 
@@ -210,6 +217,9 @@ export async function checkAiHealth(
       selectedKeySource?: unknown;
       activeKeySource?: unknown;
       availableKeys?: unknown;
+      fallbackUsed?: unknown;
+      fallbackNotice?: unknown;
+      errorCode?: unknown;
     };
 
     const rawStatus = data.status;
@@ -217,16 +227,21 @@ export async function checkAiHealth(
       rawStatus === 'connected' ||
       rawStatus === 'not_configured' ||
       rawStatus === 'unauthorized' ||
+      rawStatus === 'model_not_found' ||
       rawStatus === 'error'
         ? rawStatus
         : response.ok
         ? 'connected'
         : response.status === 401 || response.status === 403
         ? 'unauthorized'
+        : response.status === 404
+        ? 'model_not_found'
         : 'error';
 
     const model =
-      typeof data.model === 'string' && data.model.trim() ? data.model.trim() : 'gemini-2.5-flash';
+      typeof data.model === 'string' && data.model.trim()
+        ? data.model.trim()
+        : DEFAULT_AI_MODEL;
     const checkedAt =
       typeof data.checkedAt === 'string' && data.checkedAt.trim()
         ? data.checkedAt
@@ -262,6 +277,16 @@ export async function checkAiHealth(
           }
         : null;
 
+    const fallbackUsed = data.fallbackUsed === true;
+    const fallbackNotice =
+      typeof data.fallbackNotice === 'string' && data.fallbackNotice.trim()
+        ? data.fallbackNotice.trim()
+        : undefined;
+    const errorCode =
+      typeof data.errorCode === 'string' && data.errorCode.trim()
+        ? data.errorCode.trim()
+        : undefined;
+
     return {
       status: normalizedStatus,
       model,
@@ -270,18 +295,28 @@ export async function checkAiHealth(
       selectedKeySource,
       activeKeySource,
       availableKeys,
+      fallbackUsed,
+      fallbackNotice,
+      errorCode,
     };
   }
 
   // Non-JSON (HTML/plain text) or malformed response
-  const isAuthError = response.status === 401 || response.status === 403;
+  const mappedStatus: AiConnectionStatusType =
+    response.status === 401 || response.status === 403
+      ? 'unauthorized'
+      : response.status === 404
+      ? 'model_not_found'
+      : 'error';
+
   return {
-    status: isAuthError ? 'unauthorized' : 'error',
-    model: 'gemini-2.5-flash',
+    status: mappedStatus,
+    model: DEFAULT_AI_MODEL,
     checkedAt: fallbackCheckedAt,
     message: getFallbackStatusMessage(response.status, true),
     selectedKeySource: keySource,
     activeKeySource: null,
     availableKeys: null,
+    fallbackUsed: false,
   };
 }

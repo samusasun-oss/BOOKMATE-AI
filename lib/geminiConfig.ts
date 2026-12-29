@@ -11,7 +11,7 @@ export interface ResolvedApiKey {
   activeSource: ConcreteApiKeyName;
 }
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 
 const PLACEHOLDER_KEYS = new Set([
@@ -22,27 +22,37 @@ const PLACEHOLDER_KEYS = new Set([
 ]);
 
 /**
- * Returns the configured Gemini model name from GEMINI_MODEL env var,
- * falling back to gemini-2.5-flash. Strips accidental quotes or leading "models/".
+ * Normalizes a model name by stripping quotes, whitespace, and any repeated
+ * leading "models/" segments so URLs never contain "models/models/...".
  */
-export function getGeminiModel(): string {
-  const raw = process.env.GEMINI_MODEL?.trim();
+export function normalizeModelName(raw?: string | null): string {
   if (!raw) return DEFAULT_GEMINI_MODEL;
 
   const cleaned = raw
+    .trim()
     .replace(/^['"]+|['"]+$/g, '')
-    .replace(/^models\//i, '')
+    .replace(/^(?:models\/)+/i, '')
+    .replace(/^\/+|\/+$/g, '')
     .trim();
 
   return cleaned || DEFAULT_GEMINI_MODEL;
 }
 
 /**
+ * Returns the configured Gemini model name from GEMINI_MODEL env var,
+ * falling back to gemini-3.5-flash-lite.
+ */
+export function getGeminiModel(): string {
+  return normalizeModelName(process.env.GEMINI_MODEL);
+}
+
+/**
  * Builds the official Gemini REST v1beta generateContent endpoint URL.
- * The API key is never placed in the URL; it is sent via the x-goog-api-key header.
+ * Guarantees "models/" appears exactly once and never embeds the API key in the URL.
  */
 export function getGenerateContentEndpoint(model: string = getGeminiModel()): string {
-  return `${GEMINI_API_BASE_URL}/models/${encodeURIComponent(model)}:generateContent`;
+  const safeModel = normalizeModelName(model);
+  return `${GEMINI_API_BASE_URL}/models/${encodeURIComponent(safeModel)}:generateContent`;
 }
 
 export function normalizeApiKeySource(value: unknown): ApiKeySource {
@@ -73,43 +83,41 @@ export function getAvailableKeyFlags(): AvailableKeyFlags {
 }
 
 /**
- * Resolves the server-side API key strictly from environment variables.
+ * Resolves ordered API key candidates strictly from server-side environment variables.
+ *
  * Priority in 'auto' mode:
  *   1. EVREN_API_KEY
  *   2. GEMINI_API_KEY
+ *
+ * If an explicit key is requested, it is tried first; if the alternate key is also
+ * configured, it is returned as the controlled fallback candidate (used ONLY on 401).
  */
-export function resolveGeminiApiKey(
+export function resolveApiKeyCandidates(
   requestedSource: ApiKeySource = 'auto'
-): ResolvedApiKey | null {
-  if (requestedSource === 'EVREN_API_KEY') {
-    const key = readValidKey('EVREN_API_KEY');
-    return key ? { apiKey: key, activeSource: 'EVREN_API_KEY' } : null;
-  }
+): ResolvedApiKey[] {
+  const evrenKey = readValidKey('EVREN_API_KEY');
+  const geminiKey = readValidKey('GEMINI_API_KEY');
+
+  const candidates: ResolvedApiKey[] = [];
 
   if (requestedSource === 'GEMINI_API_KEY') {
-    const key = readValidKey('GEMINI_API_KEY');
-    return key ? { apiKey: key, activeSource: 'GEMINI_API_KEY' } : null;
+    if (geminiKey) candidates.push({ apiKey: geminiKey, activeSource: 'GEMINI_API_KEY' });
+    if (evrenKey) candidates.push({ apiKey: evrenKey, activeSource: 'EVREN_API_KEY' });
+    return candidates;
   }
 
-  const evrenKey = readValidKey('EVREN_API_KEY');
-  if (evrenKey) {
-    return { apiKey: evrenKey, activeSource: 'EVREN_API_KEY' };
-  }
-
-  const geminiKey = readValidKey('GEMINI_API_KEY');
-  if (geminiKey) {
-    return { apiKey: geminiKey, activeSource: 'GEMINI_API_KEY' };
-  }
-
-  return null;
+  // Both 'auto' and 'EVREN_API_KEY' try EVREN_API_KEY first, then GEMINI_API_KEY.
+  if (evrenKey) candidates.push({ apiKey: evrenKey, activeSource: 'EVREN_API_KEY' });
+  if (geminiKey) candidates.push({ apiKey: geminiKey, activeSource: 'GEMINI_API_KEY' });
+  return candidates;
 }
 
 export function getMissingKeyMessage(requestedSource: ApiKeySource): string {
   if (requestedSource === 'EVREN_API_KEY') {
-    return 'Sunucuda EVREN_API_KEY ortam değişkeni tanımlı değil. Vercel Environment Variables bölümüne EVREN_API_KEY ekleyin veya GEMINI_API_KEY seçeneğine geçin.';
+    return 'Sunucuda EVREN_API_KEY (ve yedek GEMINI_API_KEY) ortam değişkeni tanımlı değil. Lütfen Vercel Environment Variables bölümünü kontrol edin.';
   }
   if (requestedSource === 'GEMINI_API_KEY') {
-    return 'Sunucuda GEMINI_API_KEY ortam değişkeni tanımlı değil. Vercel Environment Variables bölümüne GEMINI_API_KEY ekleyin veya EVREN_API_KEY seçeneğine geçin.';
+    return 'Sunucuda GEMINI_API_KEY (ve yedek EVREN_API_KEY) ortam değişkeni tanımlı değil. Lütfen Vercel Environment Variables bölümünü kontrol edin.';
   }
   return 'Sunucuda EVREN_API_KEY veya GEMINI_API_KEY ortam değişkeni tanımlı değil. Lütfen Vercel Environment Variables bölümüne en az birini ekleyin.';
 }

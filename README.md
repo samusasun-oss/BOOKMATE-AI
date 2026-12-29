@@ -21,14 +21,14 @@ Gemini API anahtarları **yalnızca sunucu tarafında** (`api/` Vercel Serverles
    - **Key:** `EVREN_API_KEY` — **Value:** Google AI Studio Gemini API anahtarınız
    - **Key:** `GEMINI_API_KEY` — **Value:** Google AI Studio Gemini API anahtarınız
    - **Environments:** `Production`, `Preview` ve `Development` seçeneklerini işaretleyin.
-4. *(İsteğe bağlı)* Farklı bir Gemini modeli kullanmak isterseniz ayrıca `GEMINI_MODEL` değişkenini tanımlayabilirsiniz (varsayılan: `gemini-2.5-flash`).
+4. *(İsteğe bağlı)* Model adını belirtmek isterseniz `GEMINI_MODEL` değişkenini `gemini-3.5-flash-lite` olarak tanımlayabilirsiniz (tanımlanmazsa varsayılan: `gemini-3.5-flash-lite`).
 5. **Save** butonuna tıklayın ve **Deployments** sekmesinden en son dağıtımı **Redeploy** edin.
 
-> **Güvenlik Notu:** API anahtarlarını asla `VITE_` önekiyle tanımlamayın ve `.env` dosyasını GitHub deposuna göndermeyin.
+> **Güvenlik ve Yedekleme Notu:** API anahtarlarını asla `VITE_` önekiyle tanımlamayın ve `.env` dosyasını GitHub deposuna göndermeyin. Sunucu öncelikli olarak `EVREN_API_KEY`, ardından `GEMINI_API_KEY` kullanır; öncelikli anahtar `401` (geçersiz anahtar) hatası döndürürse diğer tanımlı anahtar kontrollü olarak denenir.
 
 ## Sunucu Tarafı API Uç Noktaları
 
-- `GET /api/health/ai?keySource=auto|EVREN_API_KEY|GEMINI_API_KEY` — Seçili API anahtarının varlığını ve gerçek Gemini API bağlantısını test eder (`connected`, `not_configured`, `unauthorized`, `error`).
+- `GET /api/health/ai?keySource=auto|EVREN_API_KEY|GEMINI_API_KEY` — Seçili API anahtarını ve gerçek Gemini API bağlantısını test eder (`connected`, `not_configured`, `unauthorized`, `model_not_found`, `error`).
 - `POST /api/ai/chat` — Seçili `keySource` ile BookMate AI sohbet yanıtı üretir.
 - `POST /api/ai/recommendations` — Seçili `keySource` ile öğrenci tercihlerine göre 5 gerçek kitap önerisi üretir.
 
