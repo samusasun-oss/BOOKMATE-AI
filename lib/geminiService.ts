@@ -1,4 +1,21 @@
-import { GoogleGenAI } from '@google/genai';
+import {
+  ApiKeySource,
+  AvailableKeyFlags,
+  ConcreteApiKeyName,
+  getAvailableKeyFlags,
+  getGeminiModel,
+  getGenerateContentEndpoint,
+  getMissingKeyMessage,
+  normalizeApiKeySource,
+  resolveGeminiApiKey,
+} from './geminiConfig.js';
+
+export {
+  getGeminiModel,
+  getAvailableKeyFlags,
+  normalizeApiKeySource,
+};
+export type { ApiKeySource, AvailableKeyFlags, ConcreteApiKeyName };
 
 export interface ServiceResponse {
   status: number;
@@ -7,214 +24,377 @@ export interface ServiceResponse {
 
 export type AiHealthStatus = 'connected' | 'not_configured' | 'unauthorized' | 'error';
 
-const DEFAULT_GEMINI_MODEL = 'gemini-helium';
-const API_KEY_ENV_NAME = 'EVREN_API_KEY';
-
-export function getGeminiModel(): string {
-  const configured = process.env.GEMINI_MODEL?.trim();
-  return configured || DEFAULT_GEMINI_MODEL;
+interface GeminiPart {
+  text: string;
+  thought?: boolean;
 }
 
-function getConfiguredApiKey(): string | null {
-  const apiKey = process.env.EVREN_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_EVREN_API_KEY' || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
+interface GeminiContent {
+  role: 'user' | 'model';
+  parts: Array<{ text: string }>;
+}
+
+interface GeminiSchema {
+  type: 'STRING' | 'NUMBER' | 'INTEGER' | 'BOOLEAN' | 'ARRAY' | 'OBJECT';
+  description?: string;
+  properties?: Record<string, GeminiSchema>;
+  required?: string[];
+  items?: GeminiSchema;
+}
+
+interface GeminiGenerationConfig {
+  temperature?: number;
+  maxOutputTokens?: number;
+  responseMimeType?: 'application/json' | 'text/plain';
+  responseSchema?: GeminiSchema;
+}
+
+interface GenerateContentRequestBody {
+  contents: GeminiContent[];
+  systemInstruction?: {
+    parts: Array<{ text: string }>;
+  };
+  generationConfig?: GeminiGenerationConfig;
+}
+
+interface GeminiApiSuccessPayload {
+  candidates?: Array<{
+    content?: {
+      role?: string;
+      parts?: GeminiPart[];
+    };
+    finishReason?: string;
+  }>;
+  promptFeedback?: {
+    blockReason?: string;
+  };
+}
+
+interface GeminiApiErrorPayload {
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+  };
+}
+
+/**
+ * Strips any potential secret-like tokens (e.g. Google API keys) before returning
+ * upstream error details to the client.
+ */
+function sanitizeUpstreamMessage(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[GİZLİ_ANAHTAR]')
+    .replace(/(?:api[_-]?key|x-goog-api-key)\s*[:=]\s*\S+/gi, '[GİZLİ_ANAHTAR]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 320);
+}
+
+function safeParseJsonText(rawText: string, contentType: string): {
+  isJson: boolean;
+  data: unknown;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { isJson: false, data: null };
   }
-  return apiKey;
-}
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = getConfiguredApiKey();
-  if (!apiKey) {
-    return null;
+  const ctLower = contentType.toLowerCase();
+  const looksJson =
+    ctLower.includes('application/json') ||
+    ctLower.includes('+json') ||
+    trimmed.startsWith('{') ||
+    trimmed.startsWith('[');
+
+  if (!looksJson) {
+    return { isJson: false, data: null };
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-}
 
-function extractNumericStatus(err: unknown): number | undefined {
-  if (!err || typeof err !== 'object') return undefined;
-  const record = err as Record<string, unknown>;
-  if (typeof record.status === 'number') return record.status;
-  if (typeof record.statusCode === 'number') return record.statusCode;
-  if (typeof record.code === 'number') return record.code;
-  if (record.error && typeof record.error === 'object') {
-    const inner = record.error as Record<string, unknown>;
-    if (typeof inner.code === 'number') return inner.code;
-    if (typeof inner.status === 'number') return inner.status;
+  try {
+    return { isJson: true, data: JSON.parse(trimmed) };
+  } catch {
+    return { isJson: false, data: null };
   }
-  return undefined;
 }
 
-export function classifyGeminiError(err: unknown): ServiceResponse {
-  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
-  const upper = rawMessage.toUpperCase();
-  const numericStatus = extractNumericStatus(err);
+function buildHttpErrorResponse(
+  httpStatus: number,
+  rawText: string,
+  parsedJson: unknown,
+  activeKeyName: ConcreteApiKeyName,
+  model: string
+): ServiceResponse {
+  const errorObj =
+    parsedJson && typeof parsedJson === 'object'
+      ? (parsedJson as GeminiApiErrorPayload).error
+      : undefined;
 
+  const upstreamRaw =
+    typeof errorObj?.message === 'string' && errorObj.message.trim()
+      ? errorObj.message.trim()
+      : !parsedJson && rawText.trim() && !rawText.trim().startsWith('<')
+      ? rawText.trim()
+      : '';
+
+  const upstreamStatus =
+    typeof errorObj?.status === 'string' ? errorObj.status.toUpperCase() : '';
+  const detail = upstreamRaw ? sanitizeUpstreamMessage(upstreamRaw) : '';
+  const upperDetail = detail.toUpperCase();
+
+  // Google sometimes returns HTTP 400 with API_KEY_INVALID when the key string is malformed/invalid.
   if (
-    numericStatus === 401 ||
-    upper.includes('UNAUTHENTICATED') ||
-    upper.includes('API KEY NOT VALID') ||
-    upper.includes('API_KEY_INVALID') ||
-    upper.includes('INVALID API KEY') ||
-    upper.includes('401')
+    httpStatus === 401 ||
+    upstreamStatus === 'UNAUTHENTICATED' ||
+    upperDetail.includes('API_KEY_INVALID') ||
+    upperDetail.includes('API KEY NOT VALID') ||
+    upperDetail.includes('INVALID API KEY')
   ) {
     return {
       status: 401,
       body: {
-        error: `Gemini API kimlik doğrulaması başarısız (401). Lütfen Vercel Environment Variables bölümündeki ${API_KEY_ENV_NAME} değerini kontrol edin.`,
+        error: detail
+          ? `Yetkilendirme hatası (401 - ${activeKeyName}): ${detail}`
+          : `Yetkilendirme hatası (401). Lütfen sunucudaki ${activeKeyName} ortam değişkenini kontrol edin.`,
+        detail: detail || undefined,
         code: 'UNAUTHORIZED',
       },
     };
   }
 
-  if (
-    numericStatus === 403 ||
-    upper.includes('PERMISSION_DENIED') ||
-    upper.includes('FORBIDDEN') ||
-    upper.includes('403')
-  ) {
+  if (httpStatus === 403 || upstreamStatus === 'PERMISSION_DENIED') {
     return {
       status: 403,
       body: {
-        error: `Gemini API erişim izni reddedildi (403). ${API_KEY_ENV_NAME} anahtarınızın bu model için yetkili olduğundan emin olun.`,
+        error: detail
+          ? `API erişim izni yok (403 - ${activeKeyName}): ${detail}`
+          : `API erişim izni yok (403). ${activeKeyName} anahtarınızın "${model}" modeli için yetkili olduğundan emin olun.`,
+        detail: detail || undefined,
         code: 'FORBIDDEN',
       },
     };
   }
 
-  if (
-    numericStatus === 404 ||
-    upper.includes('NOT_FOUND') ||
-    upper.includes('IS NOT FOUND') ||
-    upper.includes('404')
-  ) {
+  if (httpStatus === 404 || upstreamStatus === 'NOT_FOUND') {
     return {
       status: 404,
       body: {
-        error: `Gemini modeli veya uç noktası bulunamadı (404). Kullanılan model (${getGeminiModel()}) bu API anahtarı veya bölge için erişilebilir olmayabilir.`,
+        error: detail
+          ? `Model veya endpoint bulunamadı (404 - ${model}): ${detail}`
+          : `Model veya endpoint bulunamadı (404). Kullanılan model (${model}) bu hesap veya sürümde desteklenmiyor olabilir.`,
+        detail: detail || undefined,
         code: 'MODEL_NOT_FOUND',
       },
     };
   }
 
-  if (
-    numericStatus === 429 ||
-    upper.includes('RESOURCE_EXHAUSTED') ||
-    upper.includes('RATE LIMIT') ||
-    upper.includes('QUOTA') ||
-    upper.includes('429')
-  ) {
+  if (httpStatus === 429 || upstreamStatus === 'RESOURCE_EXHAUSTED') {
     return {
       status: 429,
       body: {
-        error:
-          'Gemini API istek veya kota sınırına ulaşıldı (429). Lütfen kısa bir süre bekleyip tekrar deneyin veya faturalandırması etkin bir API anahtarı kullanın.',
+        error: detail
+          ? `İstek limiti aşıldı (429): ${detail}`
+          : 'İstek limiti aşıldı (429). Lütfen kısa bir süre bekleyip tekrar deneyin veya diğer API anahtarını seçin.',
+        detail: detail || undefined,
         code: 'RATE_LIMITED',
       },
     };
   }
 
-  if (
-    numericStatus === 400 ||
-    upper.includes('INVALID_ARGUMENT') ||
-    upper.includes('BAD REQUEST') ||
-    upper.includes('400')
-  ) {
+  if (httpStatus === 400 || upstreamStatus === 'INVALID_ARGUMENT') {
     return {
       status: 400,
       body: {
-        error:
-          'Gemini API isteği geçersiz parametre içeriyor (400). Lütfen girdilerinizi kontrol edip tekrar deneyin.',
+        error: detail
+          ? `Geçersiz API isteği (400): ${detail}`
+          : 'Geçersiz API isteği (400). Gemini API istek gövdesini kabul etmedi.',
+        detail: detail || undefined,
         code: 'BAD_REQUEST',
       },
     };
   }
 
+  const normalizedStatus = httpStatus >= 500 && httpStatus <= 599 ? httpStatus : 500;
   return {
-    status: 500,
+    status: normalizedStatus,
     body: {
-      error:
-        'Gemini servisine bağlanırken beklenmeyen bir sunucu hatası oluştu (500). Lütfen biraz sonra tekrar deneyin.',
+      error: detail
+        ? `Sunucu hatası (${normalizedStatus}): ${detail}`
+        : `Sunucu hatası (${normalizedStatus}). Gemini servisi şu anda geçerli bir yanıt veremedi.`,
+      detail: detail || undefined,
       code: 'INTERNAL_SERVER_ERROR',
     },
   };
 }
 
-export async function handleAiHealthCheck(): Promise<ServiceResponse> {
-  const model = getGeminiModel();
-  const checkedAt = new Date().toISOString();
-  const ai = getGeminiClient();
+/**
+ * Sends a clean, schema-compliant POST request to Gemini v1beta generateContent.
+ * Reads response.text() first, checks HTTP status and Content-Type, and never crashes on HTML/text.
+ */
+async function callGeminiGenerateContent(params: {
+  apiKey: string;
+  activeSource: ConcreteApiKeyName;
+  model: string;
+  requestBody: GenerateContentRequestBody;
+}): Promise<
+  | { ok: true; text: string; finishReason?: string }
+  | { ok: false; errorResponse: ServiceResponse }
+> {
+  const { apiKey, activeSource, model, requestBody } = params;
+  const endpoint = getGenerateContentEndpoint(model);
 
-  if (!ai) {
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify(requestBody),
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? sanitizeUpstreamMessage(err.message) : '';
     return {
-      status: 200,
-      body: {
-        status: 'not_configured' as AiHealthStatus,
-        model,
-        checkedAt,
-        message: `Sunucuda ${API_KEY_ENV_NAME} ortam değişkeni tanımlı değil.`,
+      ok: false,
+      errorResponse: {
+        status: 500,
+        body: {
+          error: rawMsg
+            ? `Sunucu hatası (500): Gemini API sunucusuna ulaşılamadı (${rawMsg}).`
+            : 'Sunucu hatası (500): Gemini API sunucusuna ulaşılamadı.',
+          code: 'NETWORK_ERROR',
+        },
       },
     };
   }
 
+  let rawText = '';
   try {
-    const supportsMinimalThinking =
-      model === 'gemini-helium' || model === 'gemini-3.5-flash-lite';
+    rawText = await response.text();
+  } catch {
+    return {
+      ok: false,
+      errorResponse: {
+        status: 500,
+        body: {
+          error: 'Sunucu hatası (500): Gemini API yanıt gövdesi okunamadı.',
+          code: 'READ_ERROR',
+        },
+      },
+    };
+  }
 
-    const interaction = await ai.interactions.create({
-      model,
-      input: 'Sadece OK yaz.',
-      ...(supportsMinimalThinking
-        ? { generation_config: { thinking_level: 'minimal' as const } }
-        : {}),
-      store: false,
-    });
+  const contentType = response.headers.get('content-type') || '';
+  const parsed = safeParseJsonText(rawText, contentType);
 
-    const output = interaction.output_text?.trim();
-    if (!output) {
-      return {
+  if (!response.ok) {
+    return {
+      ok: false,
+      errorResponse: buildHttpErrorResponse(
+        response.status,
+        rawText,
+        parsed.isJson ? parsed.data : null,
+        activeSource,
+        model
+      ),
+    };
+  }
+
+  if (!parsed.isJson || !parsed.data || typeof parsed.data !== 'object') {
+    return {
+      ok: false,
+      errorResponse: {
         status: 502,
         body: {
-          status: 'error' as AiHealthStatus,
-          model,
-          checkedAt,
-          httpStatus: 502,
-          message: 'Gemini API bağlantı testinde boş yanıt döndürdü.',
+          error:
+            'Gemini API beklenen JSON yerine HTML veya düz metin yanıtı döndürdü (502).',
+          code: 'NON_JSON_UPSTREAM_RESPONSE',
         },
-      };
-    }
-
-    return {
-      status: 200,
-      body: {
-        status: 'connected' as AiHealthStatus,
-        model,
-        checkedAt,
-        httpStatus: 200,
-        message: 'Gemini API bağlantısı doğrulandı.',
-      },
-    };
-  } catch (err) {
-    const classified = classifyGeminiError(err);
-    const isUnauthorized = classified.status === 401 || classified.status === 403;
-
-    return {
-      status: classified.status,
-      body: {
-        status: (isUnauthorized ? 'unauthorized' : 'error') as AiHealthStatus,
-        model,
-        checkedAt,
-        httpStatus: classified.status,
-        message:
-          typeof classified.body.error === 'string'
-            ? classified.body.error
-            : 'Gemini API bağlantısı kurulamadı.',
       },
     };
   }
+
+  const payload = parsed.data as GeminiApiSuccessPayload;
+  const candidate = payload.candidates?.[0];
+  const parts = candidate?.content?.parts ?? [];
+
+  // Filter out any internal thinking parts (thought: true) and collect visible text parts.
+  const visibleText = parts
+    .filter((p) => p && typeof p.text === 'string' && !p.thought)
+    .map((p) => p.text)
+    .join('')
+    .trim();
+
+  if (!visibleText) {
+    const blockReason = payload.promptFeedback?.blockReason;
+    const finishReason = candidate?.finishReason;
+    const reasonNote = blockReason
+      ? ` (Engelleme nedeni: ${blockReason})`
+      : finishReason && finishReason !== 'STOP'
+      ? ` (Durum: ${finishReason})`
+      : '';
+
+    return {
+      ok: false,
+      errorResponse: {
+        status: 502,
+        body: {
+          error: `Gemini API boş metin yanıtı döndürdü${reasonNote}. Lütfen tekrar deneyin.`,
+          code: 'EMPTY_MODEL_RESPONSE',
+        },
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    text: visibleText,
+    finishReason: candidate?.finishReason,
+  };
+}
+
+/**
+ * Converts chat messages to valid Gemini generateContent contents:
+ * - Maps 'assistant' -> 'model'
+ * - Removes leading 'model' turns so the first turn is always 'user'
+ * - Merges consecutive turns of the same role to prevent HTTP 400 role alternation errors
+ */
+function buildNormalizedChatContents(
+  messages: Array<{ role: 'user' | 'assistant'; text: string }>
+): GeminiContent[] {
+  const mapped: GeminiContent[] = [];
+
+  for (const msg of messages) {
+    const cleanText = msg.text.trim().slice(0, 2000);
+    if (!cleanText) continue;
+
+    const geminiRole: 'user' | 'model' = msg.role === 'user' ? 'user' : 'model';
+
+    // Gemini generateContent expects the conversation to begin with a 'user' turn.
+    if (mapped.length === 0 && geminiRole !== 'user') {
+      continue;
+    }
+
+    const previous = mapped[mapped.length - 1];
+    if (previous && previous.role === geminiRole) {
+      previous.parts.push({ text: cleanText });
+    } else {
+      mapped.push({
+        role: geminiRole,
+        parts: [{ text: cleanText }],
+      });
+    }
+  }
+
+  return mapped;
+}
+
+function stripMarkdownJsonFence(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
 }
 
 function sanitizeString(value: unknown, maxLen = 400): string {
@@ -231,6 +411,84 @@ function sanitizeStringArray(value: unknown, maxItems = 15, maxLen = 80): string
     .slice(0, maxItems);
 }
 
+export async function handleAiHealthCheck(
+  requestedSourceRaw?: unknown
+): Promise<ServiceResponse> {
+  const selectedKeySource = normalizeApiKeySource(requestedSourceRaw);
+  const availableKeys = getAvailableKeyFlags();
+  const model = getGeminiModel();
+  const checkedAt = new Date().toISOString();
+  const resolved = resolveGeminiApiKey(selectedKeySource);
+
+  if (!resolved) {
+    return {
+      status: 200,
+      body: {
+        status: 'not_configured' as AiHealthStatus,
+        model,
+        checkedAt,
+        selectedKeySource,
+        activeKeySource: null,
+        availableKeys,
+        message: getMissingKeyMessage(selectedKeySource),
+      },
+    };
+  }
+
+  const callResult = await callGeminiGenerateContent({
+    apiKey: resolved.apiKey,
+    activeSource: resolved.activeSource,
+    model,
+    requestBody: {
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: 'Sadece OK yaz.' }],
+        },
+      ],
+      generationConfig: {
+        temperature: 0,
+        maxOutputTokens: 256,
+      },
+    },
+  });
+
+  if (!callResult.ok) {
+    const errRes = callResult.errorResponse;
+    const isUnauthorized = errRes.status === 401 || errRes.status === 403;
+    return {
+      status: errRes.status,
+      body: {
+        status: (isUnauthorized ? 'unauthorized' : 'error') as AiHealthStatus,
+        model,
+        checkedAt,
+        selectedKeySource,
+        activeKeySource: resolved.activeSource,
+        availableKeys,
+        httpStatus: errRes.status,
+        message:
+          typeof errRes.body.error === 'string'
+            ? errRes.body.error
+            : 'Gemini API bağlantısı kurulamadı.',
+      },
+    };
+  }
+
+  return {
+    status: 200,
+    body: {
+      status: 'connected' as AiHealthStatus,
+      model,
+      checkedAt,
+      selectedKeySource,
+      activeKeySource: resolved.activeSource,
+      availableKeys,
+      httpStatus: 200,
+      message: `Gemini API bağlantısı ${resolved.activeSource} ile doğrulandı.`,
+    },
+  };
+}
+
 const BOOKMATE_CORE_SYSTEM_PROMPT = `Sen BOOKMATE (BookMate AI) adlı, lise öğrencileri için tasarlanmış profesyonel, samimi, yargılamayan ve bilgili bir yapay zekâ okuma danışmanısın.
 
 Temel kuralların:
@@ -243,21 +501,22 @@ Temel kuralların:
 - KESİN DOĞRULUK KURALI: Asla hayali veya uydurma kitap adı, yazar adı, ISBN numarası, yayınevi ya da yayın yılı uydurma. Yalnızca gerçekten var olan, iyi bilinen kitapları öner. Bir kitabın herhangi bir detayı (ör. tam sayfa sayısı veya basım bilgisi) hakkında emin değilsen bunu uydurma ve "bu bilginin doğrulanması gerekir" şeklinde açıkça belirt.`;
 
 export async function handleChatRequest(rawBody: unknown): Promise<ServiceResponse> {
-  const ai = getGeminiClient();
-  if (!ai) {
-    return {
-      status: 503,
-      body: {
-        error: `Sunucuda ${API_KEY_ENV_NAME} ortam değişkeni tanımlı değil. Lütfen Vercel Project Settings > Environment Variables bölümüne ${API_KEY_ENV_NAME} ekleyin.`,
-        code: 'MISSING_API_KEY',
-      },
-    };
-  }
-
   if (!rawBody || typeof rawBody !== 'object') {
     return {
       status: 400,
       body: { error: 'Geçersiz istek gövdesi gönderildi (400).', code: 'BAD_REQUEST' },
+    };
+  }
+
+  const keySource = normalizeApiKeySource((rawBody as { keySource?: unknown }).keySource);
+  const resolved = resolveGeminiApiKey(keySource);
+  if (!resolved) {
+    return {
+      status: 503,
+      body: {
+        error: getMissingKeyMessage(keySource),
+        code: 'MISSING_API_KEY',
+      },
     };
   }
 
@@ -304,10 +563,14 @@ export async function handleChatRequest(rawBody: unknown): Promise<ServiceRespon
     )
     .slice(-14);
 
-  if (validMessages.length === 0) {
+  const normalizedContents = buildNormalizedChatContents(validMessages);
+  if (normalizedContents.length === 0) {
     return {
       status: 400,
-      body: { error: 'Boş mesaj gönderilemez (400).', code: 'BAD_REQUEST' },
+      body: {
+        error: 'Sohbet için en az bir kullanıcı mesajı gereklidir (400).',
+        code: 'BAD_REQUEST',
+      },
     };
   }
 
@@ -351,57 +614,103 @@ ${readingList || '- Şu an aktif kitap yok.'}
 
 Yanıt verirken bu gerçek verilerden yararlan; gerektiğinde kısa maddeler kullan ve konuşmayı doğal bir şekilde sürdür.`;
 
-  try {
-    const conversationText = validMessages
-      .map((m) => `${m.role === 'user' ? userName : 'BookMate AI'}: ${m.text.slice(0, 1500)}`)
-      .join('\n\n');
+  const model = getGeminiModel();
+  const callResult = await callGeminiGenerateContent({
+    apiKey: resolved.apiKey,
+    activeSource: resolved.activeSource,
+    model,
+    requestBody: {
+      systemInstruction: {
+        parts: [{ text: `${BOOKMATE_CORE_SYSTEM_PROMPT}\n${studentContextBlock}` }],
+      },
+      contents: normalizedContents,
+      generationConfig: {
+        temperature: 0.7,
+        maxOutputTokens: 2048,
+      },
+    },
+  });
 
-    const interaction = await ai.interactions.create({
-      model: getGeminiModel(),
-      input: conversationText,
-      system_instruction: `${BOOKMATE_CORE_SYSTEM_PROMPT}\n${studentContextBlock}`,
-      store: false,
-    });
-
-    const reply = interaction.output_text?.trim();
-    if (!reply) {
-      return {
-        status: 502,
-        body: {
-          error:
-            'BookMate AI şu anda boş bir yanıt döndürdü. Lütfen sorunuzu tekrar gönderin.',
-          code: 'EMPTY_MODEL_RESPONSE',
-        },
-      };
-    }
-
-    return {
-      status: 200,
-      body: { reply },
-    };
-  } catch (err) {
-    return classifyGeminiError(err);
+  if (!callResult.ok) {
+    return callResult.errorResponse;
   }
+
+  return {
+    status: 200,
+    body: {
+      reply: callResult.text,
+      model,
+      usedKeySource: resolved.activeSource,
+    },
+  };
 }
+
+const RECOMMENDATIONS_RESPONSE_SCHEMA: GeminiSchema = {
+  type: 'ARRAY',
+  items: {
+    type: 'OBJECT',
+    properties: {
+      title: { type: 'STRING', description: 'Gerçek kitabın Türkçe adı' },
+      author: { type: 'STRING', description: 'Gerçek yazarın tam adı' },
+      genre: { type: 'STRING', description: 'Kitabın Türkçe türü' },
+      description: {
+        type: 'STRING',
+        description: 'Spoiler vermeyen 2-3 cümlelik kısa açıklama',
+      },
+      reason: {
+        type: 'STRING',
+        description: 'Bu kitabın öğrenciye neden uygun olduğunu açıklayan 1-2 cümle',
+      },
+      difficulty: {
+        type: 'STRING',
+        description: 'Tahmini okuma zorluğu: Başlangıç, Orta veya İleri',
+      },
+      readingDuration: {
+        type: 'STRING',
+        description: 'Yaklaşık okuma süresi (örn: 6–8 saat / yaklaşık 5 gün)',
+      },
+      recommendationMessage: {
+        type: 'STRING',
+        description: 'Öğrenciye yönelik samimi, kısa bir öneri mesajı',
+      },
+      estimatedPages: {
+        type: 'INTEGER',
+        description: 'Yaklaşık sayfa sayısı (gerçekçi tam sayı)',
+      },
+    },
+    required: [
+      'title',
+      'author',
+      'genre',
+      'description',
+      'reason',
+      'difficulty',
+      'readingDuration',
+      'recommendationMessage',
+      'estimatedPages',
+    ],
+  },
+};
 
 export async function handleRecommendationsRequest(
   rawBody: unknown
 ): Promise<ServiceResponse> {
-  const ai = getGeminiClient();
-  if (!ai) {
-    return {
-      status: 503,
-      body: {
-        error: `Sunucuda ${API_KEY_ENV_NAME} ortam değişkeni tanımlı değil. Lütfen Vercel Project Settings > Environment Variables bölümüne ${API_KEY_ENV_NAME} ekleyin.`,
-        code: 'MISSING_API_KEY',
-      },
-    };
-  }
-
   if (!rawBody || typeof rawBody !== 'object') {
     return {
       status: 400,
       body: { error: 'Geçersiz istek gövdesi gönderildi (400).', code: 'BAD_REQUEST' },
+    };
+  }
+
+  const keySource = normalizeApiKeySource((rawBody as { keySource?: unknown }).keySource);
+  const resolved = resolveGeminiApiKey(keySource);
+  if (!resolved) {
+    return {
+      status: 503,
+      body: {
+        error: getMissingKeyMessage(keySource),
+        code: 'MISSING_API_KEY',
+      },
     };
   }
 
@@ -471,105 +780,69 @@ export async function handleRecommendationsRequest(
     '4. Tüm alanları doğal, motive edici Türkçe ile doldur.',
   ].filter(Boolean);
 
-  try {
-    const interaction = await ai.interactions.create({
-      model: getGeminiModel(),
-      system_instruction: `${BOOKMATE_CORE_SYSTEM_PROMPT}\n\nYalnızca geçerli JSON dizisi üret. Her zaman tam 5 gerçek kitap öner.`,
-      input: lines.join('\n'),
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              title: { type: 'string', description: 'Gerçek kitabın Türkçe adı' },
-              author: { type: 'string', description: 'Gerçek yazarın tam adı' },
-              genre: { type: 'string', description: 'Kitabın Türkçe türü' },
-              description: {
-                type: 'string',
-                description: 'Spoiler vermeyen 2-3 cümlelik kısa açıklama',
-              },
-              reason: {
-                type: 'string',
-                description: 'Bu kitabın öğrenciye neden uygun olduğunu açıklayan 1-2 cümle',
-              },
-              difficulty: {
-                type: 'string',
-                description: 'Tahmini okuma zorluğu: Başlangıç, Orta veya İleri',
-              },
-              readingDuration: {
-                type: 'string',
-                description: 'Yaklaşık okuma süresi (örn: 6–8 saat / yaklaşık 5 gün)',
-              },
-              recommendationMessage: {
-                type: 'string',
-                description: 'Öğrenciye yönelik samimi, kısa bir öneri mesajı',
-              },
-              estimatedPages: {
-                type: 'integer',
-                description: 'Yaklaşık sayfa sayısı (gerçekçi tam sayı)',
-              },
-            },
-            required: [
-              'title',
-              'author',
-              'genre',
-              'description',
-              'reason',
-              'difficulty',
-              'readingDuration',
-              'recommendationMessage',
-              'estimatedPages',
-            ],
+  const model = getGeminiModel();
+  const callResult = await callGeminiGenerateContent({
+    apiKey: resolved.apiKey,
+    activeSource: resolved.activeSource,
+    model,
+    requestBody: {
+      systemInstruction: {
+        parts: [
+          {
+            text: `${BOOKMATE_CORE_SYSTEM_PROMPT}\n\nYalnızca geçerli JSON dizisi üret. Her zaman tam 5 gerçek kitap öner.`,
           },
-        },
+        ],
       },
-    });
-
-    const raw = interaction.output_text?.trim();
-    if (!raw) {
-      return {
-        status: 502,
-        body: {
-          error: 'Yapay zekâdan öneri yanıtı alınamadı. Lütfen tekrar deneyin.',
-          code: 'EMPTY_MODEL_RESPONSE',
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: lines.join('\n') }],
         },
-      };
-    }
+      ],
+      generationConfig: {
+        temperature: 0.6,
+        maxOutputTokens: 4096,
+        responseMimeType: 'application/json',
+        responseSchema: RECOMMENDATIONS_RESPONSE_SCHEMA,
+      },
+    },
+  });
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return {
-        status: 502,
-        body: {
-          error:
-            'Yapay zekâ öneri yanıtı geçerli JSON biçiminde dönmedi. Lütfen tekrar deneyin.',
-          code: 'INVALID_MODEL_JSON',
-        },
-      };
-    }
-
-    if (!Array.isArray(parsed) || parsed.length === 0) {
-      return {
-        status: 502,
-        body: {
-          error:
-            'Uygun kitap önerisi üretilemedi. Kriterlerinizi biraz genişletip tekrar deneyin.',
-          code: 'EMPTY_RECOMMENDATIONS',
-        },
-      };
-    }
-
-    return {
-      status: 200,
-      body: { recommendations: parsed },
-    };
-  } catch (err) {
-    return classifyGeminiError(err);
+  if (!callResult.ok) {
+    return callResult.errorResponse;
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripMarkdownJsonFence(callResult.text));
+  } catch {
+    return {
+      status: 502,
+      body: {
+        error:
+          'Yapay zekâ öneri yanıtı geçerli JSON biçiminde dönmedi. Lütfen tekrar deneyin.',
+        code: 'INVALID_MODEL_JSON',
+      },
+    };
+  }
+
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return {
+      status: 502,
+      body: {
+        error:
+          'Uygun kitap önerisi üretilemedi. Kriterlerinizi biraz genişletip tekrar deneyin.',
+        code: 'EMPTY_RECOMMENDATIONS',
+      },
+    };
+  }
+
+  return {
+    status: 200,
+    body: {
+      recommendations: parsed,
+      model,
+      usedKeySource: resolved.activeSource,
+    },
+  };
 }

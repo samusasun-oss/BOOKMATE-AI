@@ -2,13 +2,17 @@ import { useState, useRef, useEffect } from 'react';
 import { Bot, Send, Sparkles, Loader2, Trash2, AlertCircle } from 'lucide-react';
 import { Book, ChatMessage, ReadingGoal, User } from '../types';
 import { ComputedReadingStats, calculateBookProgress } from '../utils/readingStats';
-import { postJson } from '../utils/apiClient';
+import { AiHealthState, ApiKeySource, postJson } from '../utils/apiClient';
+import { ApiKeySourceSwitcher } from '../components/AiConnectionStatus';
 
 interface AIAssistantPageProps {
   user: User;
   books: Book[];
   goals: ReadingGoal;
   stats: ComputedReadingStats;
+  aiHealth: AiHealthState;
+  apiKeySource: ApiKeySource;
+  onChangeApiKeySource: (source: ApiKeySource) => void;
   messages: ChatMessage[];
   pendingPrompt: string | null;
   onConsumePendingPrompt: () => void;
@@ -30,6 +34,9 @@ export function AIAssistantPage({
   books,
   goals,
   stats,
+  aiHealth,
+  apiKeySource,
+  onChangeApiKeySource,
   messages,
   pendingPrompt,
   onConsumePendingPrompt,
@@ -83,6 +90,7 @@ export function AIAssistantPage({
         .map((b) => `${b.title} (${b.author})`);
 
       const data = await postJson<{ reply?: string }>('/api/ai/chat', {
+        keySource: apiKeySource,
         messages: [...messages, userMsg].map((m) => ({ role: m.role, text: m.text })),
         context: {
           userName: user.firstName,
@@ -154,14 +162,22 @@ export function AIAssistantPage({
             Kütüphaneni, okuma serini ve hedeflerini dikkate alarak sana özel öneriler ve planlar sunar.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onRequestClearChat}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-light-outline-variant bg-light-surface-container-lowest font-label text-label-md text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container-low self-start sm:self-auto whitespace-nowrap"
-        >
-          <Trash2 className="w-4 h-4" />
-          <span>Sohbeti Temizle</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <ApiKeySourceSwitcher
+            apiKeySource={apiKeySource}
+            availableKeys={aiHealth.availableKeys}
+            disabled={loading || aiHealth.status === 'checking'}
+            onChange={onChangeApiKeySource}
+          />
+          <button
+            type="button"
+            onClick={onRequestClearChat}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-light-outline-variant bg-light-surface-container-lowest font-label text-label-md text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container-low whitespace-nowrap"
+          >
+            <Trash2 className="w-4 h-4" />
+            <span>Sohbeti Temizle</span>
+          </button>
+        </div>
       </header>
 
       {/* Suggested Questions */}

@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { NavPage, User } from '../types';
-import { AiHealthState } from '../utils/apiClient';
+import { AiHealthState, ApiKeySource } from '../utils/apiClient';
 import { Avatar } from './Avatar';
 import { AiConnectionStatus } from './AiConnectionStatus';
 
@@ -22,6 +22,8 @@ interface SidebarProps {
   onSelectPage: (page: NavPage) => void;
   user: User;
   aiHealth: AiHealthState;
+  apiKeySource: ApiKeySource;
+  onChangeApiKeySource: (source: ApiKeySource) => void;
   onRecheckAiHealth: () => void;
   mobileOpen: boolean;
   onOpenMobile: () => void;
@@ -45,6 +47,8 @@ export function Sidebar({
   onSelectPage,
   user,
   aiHealth,
+  apiKeySource,
+  onChangeApiKeySource,
   onRecheckAiHealth,
   mobileOpen,
   onOpenMobile,
@@ -156,6 +160,8 @@ export function Sidebar({
         <div className="p-4 border-t border-light-outline-variant flex flex-col gap-3">
           <AiConnectionStatus
             health={aiHealth}
+            apiKeySource={apiKeySource}
+            onChangeApiKeySource={onChangeApiKeySource}
             onRecheck={onRecheckAiHealth}
             variant="sidebar"
           />

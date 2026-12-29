@@ -13,12 +13,16 @@ import {
 import { AIRecommendationItem, Book, User } from '../types';
 import { ALL_GENRES } from '../data/initialData';
 import { normalizeBookKey } from '../utils/readingStats';
-import { postJson } from '../utils/apiClient';
+import { AiHealthState, ApiKeySource, postJson } from '../utils/apiClient';
 import { BookCover } from '../components/BookCover';
+import { ApiKeySourceSwitcher } from '../components/AiConnectionStatus';
 
 interface AIRecommendationsPageProps {
   user: User;
   books: Book[];
+  aiHealth: AiHealthState;
+  apiKeySource: ApiKeySource;
+  onChangeApiKeySource: (source: ApiKeySource) => void;
   savedRecommendations: AIRecommendationItem[];
   similarTargetBook: Book | null;
   onConsumeSimilarTarget: () => void;
@@ -61,6 +65,9 @@ interface ApiRecommendation {
 export function AIRecommendationsPage({
   user,
   books,
+  aiHealth,
+  apiKeySource,
+  onChangeApiKeySource,
   savedRecommendations,
   similarTargetBook,
   onConsumeSimilarTarget,
@@ -122,6 +129,7 @@ export function AIRecommendationsPage({
         const data = await postJson<{ recommendations?: ApiRecommendation[] }>(
           '/api/ai/recommendations',
           {
+            keySource: apiKeySource,
             genres: selectedGenres,
             favoriteAuthors: splitCommaList(favoriteAuthorsInput),
             ageRange,
@@ -170,6 +178,7 @@ export function AIRecommendationsPage({
       }
     },
     [
+      apiKeySource,
       selectedGenres,
       favoriteAuthorsInput,
       ageRange,
@@ -212,17 +221,27 @@ export function AIRecommendationsPage({
 
   return (
     <div className="max-w-7xl mx-auto flex flex-col gap-8">
-      <header className="flex flex-col gap-1">
-        <div className="inline-flex items-center gap-2 text-light-tertiary">
-          <Sparkles className="w-4 h-4" />
-          <span className="font-label text-label-md">BOOKMATE Öneri Motoru</span>
+      <header className="flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+        <div className="flex flex-col gap-1">
+          <div className="inline-flex items-center gap-2 text-light-tertiary">
+            <Sparkles className="w-4 h-4" />
+            <span className="font-label text-label-md">BOOKMATE Öneri Motoru</span>
+          </div>
+          <h1 className="font-display text-display-lg-mobile lg:text-headline-lg text-light-on-surface">
+            AI Kitap Önerileri
+          </h1>
+          <p className="font-body text-body-lg text-light-on-surface-variant">
+            Okuma zevkini ve hedeflerini paylaş; BookMate AI senin için gerçek ve doğrulanabilir en az 5 kitap önersin.
+          </p>
         </div>
-        <h1 className="font-display text-display-lg-mobile lg:text-headline-lg text-light-on-surface">
-          AI Kitap Önerileri
-        </h1>
-        <p className="font-body text-body-lg text-light-on-surface-variant">
-          Okuma zevkini ve hedeflerini paylaş; BookMate AI senin için gerçek ve doğrulanabilir en az 5 kitap önersin.
-        </p>
+        <div className="shrink-0">
+          <ApiKeySourceSwitcher
+            apiKeySource={apiKeySource}
+            availableKeys={aiHealth.availableKeys}
+            disabled={loading || aiHealth.status === 'checking'}
+            onChange={onChangeApiKeySource}
+          />
+        </div>
       </header>
 
       {/* 8-Input Preference Form */}

@@ -2,12 +2,18 @@ import { useState, useEffect } from 'react';
 import { Save, RotateCcw, Bell, HardDrive, Trash2, AlertCircle } from 'lucide-react';
 import { User } from '../types';
 import { ALL_GENRES } from '../data/initialData';
+import { AiHealthState, ApiKeySource } from '../utils/apiClient';
 import { Avatar } from '../components/Avatar';
+import { AiConnectionStatus } from '../components/AiConnectionStatus';
 
 interface SettingsPageProps {
   user: User;
   demoBookCount: number;
   userBookCount: number;
+  aiHealth: AiHealthState;
+  apiKeySource: ApiKeySource;
+  onChangeApiKeySource: (source: ApiKeySource) => void;
+  onRecheckAiHealth: () => void;
   onUpdateUser: (user: User) => void;
   onRequestResetDemo: () => void;
   onRequestClearDemoOnly: () => void;
@@ -17,6 +23,10 @@ export function SettingsPage({
   user,
   demoBookCount,
   userBookCount,
+  aiHealth,
+  apiKeySource,
+  onChangeApiKeySource,
+  onRecheckAiHealth,
   onUpdateUser,
   onRequestResetDemo,
   onRequestClearDemoOnly,
@@ -88,9 +98,17 @@ export function SettingsPage({
           Ayarlar
         </h1>
         <p className="font-body text-body-lg text-light-on-surface-variant">
-          Profil bilgilerini, favori tür ve yazarlarını, hatırlatıcılarını ve yerel verilerini yönet.
+          Profil bilgilerini, yapay zekâ API anahtarı seçimini, hatırlatıcılarını ve yerel verilerini yönet.
         </p>
       </header>
+
+      <AiConnectionStatus
+        health={aiHealth}
+        apiKeySource={apiKeySource}
+        onChangeApiKeySource={onChangeApiKeySource}
+        onRecheck={onRecheckAiHealth}
+        variant="settings"
+      />
 
       <form
         onSubmit={handleSave}

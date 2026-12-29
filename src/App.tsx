@@ -23,7 +23,13 @@ import {
   getTodayISO,
   normalizeBookKey,
 } from './utils/readingStats';
-import { AiHealthState, checkAiHealth } from './utils/apiClient';
+import {
+  AiHealthState,
+  ApiKeySource,
+  checkAiHealth,
+  loadSelectedApiKeySource,
+  saveSelectedApiKeySource,
+} from './utils/apiClient';
 import { Sidebar } from './components/Sidebar';
 import { BookDetailModal } from './components/BookDetailModal';
 import { BookFormModal, BookFormValues } from './components/BookFormModal';
@@ -73,40 +79,61 @@ export default function App() {
   const [similarTargetBook, setSimilarTargetBook] = useState<Book | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
 
-  const [aiHealth, setAiHealth] = useState<AiHealthState>({
+  const [apiKeySource, setApiKeySource] = useState<ApiKeySource>(loadSelectedApiKeySource);
+  const [aiHealth, setAiHealth] = useState<AiHealthState>(() => ({
     status: 'checking',
-    model: 'gemini-helium',
+    model: 'gemini-2.5-flash',
     checkedAt: null,
     message: 'Gemini API bağlantısı kontrol ediliyor...',
-  });
+    selectedKeySource: loadSelectedApiKeySource(),
+    activeKeySource: null,
+    availableKeys: null,
+  }));
   const healthCheckInitializedRef = useRef(false);
+  const latestHealthRequestIdRef = useRef(0);
 
   const [toast, setToast] = useState<{ message: string; variant: 'default' | 'error' } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const runAiHealthCheck = async (isManual = false) => {
+  const runAiHealthCheck = async (
+    isManual = false,
+    sourceOverride?: ApiKeySource
+  ) => {
+    const targetSource = sourceOverride ?? apiKeySource;
+    const requestId = ++latestHealthRequestIdRef.current;
+
     setAiHealth((prev) => ({
       ...prev,
       status: 'checking',
+      selectedKeySource: targetSource,
       message: 'Gemini API bağlantısı kontrol ediliyor...',
     }));
-    const result = await checkAiHealth();
+    const result = await checkAiHealth(targetSource);
+    if (requestId !== latestHealthRequestIdRef.current) return;
+
     setAiHealth(result);
     if (isManual) {
       if (result.status === 'connected') {
-        showToast('Yapay zekâ bağlantısı doğrulandı!');
+        const activeLabel = result.activeKeySource ? ` (${result.activeKeySource})` : '';
+        showToast(`Yapay zekâ bağlantısı doğrulandı${activeLabel}!`);
       } else if (result.status === 'not_configured') {
-        showToast('EVREN_API_KEY sunucuda tanımlı değil.', 'error');
+        showToast(result.message, 'error');
       } else {
         showToast(result.message, 'error');
       }
     }
   };
 
+  const handleChangeApiKeySource = (nextSource: ApiKeySource) => {
+    setApiKeySource(nextSource);
+    saveSelectedApiKeySource(nextSource);
+    void runAiHealthCheck(true, nextSource);
+  };
+
   useEffect(() => {
     if (healthCheckInitializedRef.current) return;
     healthCheckInitializedRef.current = true;
-    void runAiHealthCheck(false);
+    void runAiHealthCheck(false, apiKeySource);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -700,6 +727,8 @@ export default function App() {
         onSelectPage={setActivePage}
         user={state.user}
         aiHealth={aiHealth}
+        apiKeySource={apiKeySource}
+        onChangeApiKeySource={handleChangeApiKeySource}
         onRecheckAiHealth={() => void runAiHealthCheck(true)}
         mobileOpen={mobileMenuOpen}
         onOpenMobile={() => setMobileMenuOpen(true)}
@@ -714,6 +743,8 @@ export default function App() {
             goals={state.goals}
             stats={stats}
             aiHealth={aiHealth}
+            apiKeySource={apiKeySource}
+            onChangeApiKeySource={handleChangeApiKeySource}
             onRecheckAiHealth={() => void runAiHealthCheck(true)}
             onNavigate={setActivePage}
             onAddFivePages={handleAddFivePages}
@@ -727,6 +758,9 @@ export default function App() {
           <AIRecommendationsPage
             user={state.user}
             books={state.books}
+            aiHealth={aiHealth}
+            apiKeySource={apiKeySource}
+            onChangeApiKeySource={handleChangeApiKeySource}
             savedRecommendations={state.lastGeneratedRecommendations}
             similarTargetBook={similarTargetBook}
             onConsumeSimilarTarget={() => setSimilarTargetBook(null)}
@@ -805,6 +839,9 @@ export default function App() {
             books={state.books}
             goals={state.goals}
             stats={stats}
+            aiHealth={aiHealth}
+            apiKeySource={apiKeySource}
+            onChangeApiKeySource={handleChangeApiKeySource}
             messages={state.chatMessages}
             pendingPrompt={pendingAiPrompt}
             onConsumePendingPrompt={() => setPendingAiPrompt(null)}
@@ -818,6 +855,10 @@ export default function App() {
             user={state.user}
             demoBookCount={demoBookCount}
             userBookCount={userBookCount}
+            aiHealth={aiHealth}
+            apiKeySource={apiKeySource}
+            onChangeApiKeySource={handleChangeApiKeySource}
+            onRecheckAiHealth={() => void runAiHealthCheck(true)}
             onUpdateUser={handleUpdateUser}
             onRequestResetDemo={handleRequestResetDemo}
             onRequestClearDemoOnly={handleRequestClearDemoOnly}

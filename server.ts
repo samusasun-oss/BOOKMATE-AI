@@ -32,11 +32,13 @@ async function startServer() {
     next(err);
   });
 
-  app.get('/api/health/ai', async (_req: Request, res: Response) => {
+  app.get('/api/health/ai', async (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     try {
-      const result = await handleAiHealthCheck();
+      const keySource =
+        typeof req.query.keySource === 'string' ? req.query.keySource : undefined;
+      const result = await handleAiHealthCheck(keySource);
       res.status(result.status).json(result.body);
     } catch {
       res.status(500).json({

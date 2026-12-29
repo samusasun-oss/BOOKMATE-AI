@@ -26,7 +26,7 @@ import {
   calculateBookProgress,
   formatTurkishTodayDisplay,
 } from '../utils/readingStats';
-import { AiHealthState } from '../utils/apiClient';
+import { AiHealthState, ApiKeySource } from '../utils/apiClient';
 import { BookCover } from '../components/BookCover';
 import { AiConnectionStatus } from '../components/AiConnectionStatus';
 
@@ -36,6 +36,8 @@ interface HomePageProps {
   goals: ReadingGoal;
   stats: ComputedReadingStats;
   aiHealth: AiHealthState;
+  apiKeySource: ApiKeySource;
+  onChangeApiKeySource: (source: ApiKeySource) => void;
   onRecheckAiHealth: () => void;
   onNavigate: (page: NavPage) => void;
   onAddFivePages: () => void;
@@ -64,6 +66,8 @@ export function HomePage({
   goals,
   stats,
   aiHealth,
+  apiKeySource,
+  onChangeApiKeySource,
   onRecheckAiHealth,
   onNavigate,
   onAddFivePages,
@@ -123,6 +127,8 @@ export function HomePage({
       {/* Live AI Connection Status */}
       <AiConnectionStatus
         health={aiHealth}
+        apiKeySource={apiKeySource}
+        onChangeApiKeySource={onChangeApiKeySource}
         onRecheck={onRecheckAiHealth}
         variant="dashboard"
       />

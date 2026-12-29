@@ -27,7 +27,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   }
 
   try {
-    const result = await handleAiHealthCheck();
+    const parsedUrl = new URL(req.url || '/api/health/ai', 'http://localhost');
+    const keySource = parsedUrl.searchParams.get('keySource') ?? undefined;
+    const result = await handleAiHealthCheck(keySource);
     sendJson(res, result.status, result.body);
   } catch {
     sendJson(res, 500, {

@@ -17,34 +17,67 @@ export type AiConnectionStatusType =
   | 'unauthorized'
   | 'error';
 
+export type ConcreteApiKeyName = 'EVREN_API_KEY' | 'GEMINI_API_KEY';
+export type ApiKeySource = 'auto' | ConcreteApiKeyName;
+
+export interface AvailableKeyFlags {
+  EVREN_API_KEY: boolean;
+  GEMINI_API_KEY: boolean;
+}
+
 export interface AiHealthState {
   status: AiConnectionStatusType;
   model: string;
   checkedAt: string | null;
   message: string;
+  selectedKeySource: ApiKeySource;
+  activeKeySource: ConcreteApiKeyName | null;
+  availableKeys: AvailableKeyFlags | null;
+}
+
+const KEY_SOURCE_STORAGE_KEY = 'bookmate_ai_key_source_v1';
+
+export function loadSelectedApiKeySource(): ApiKeySource {
+  try {
+    const raw = window.localStorage.getItem(KEY_SOURCE_STORAGE_KEY);
+    if (raw === 'EVREN_API_KEY' || raw === 'GEMINI_API_KEY' || raw === 'auto') {
+      return raw;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return 'auto';
+}
+
+export function saveSelectedApiKeySource(source: ApiKeySource): void {
+  try {
+    window.localStorage.setItem(KEY_SOURCE_STORAGE_KEY, source);
+  } catch {
+    // ignore storage access issues
+  }
 }
 
 function getFallbackStatusMessage(status: number, isNonJson: boolean): string {
   switch (status) {
     case 400:
-      return 'Geçersiz istek gönderildi (400). Lütfen form bilgilerinizi kontrol edip tekrar deneyin.';
+      return 'Geçersiz API isteği (400). Lütfen gönderilen parametreleri kontrol edip tekrar deneyin.';
     case 401:
-      return 'API kimlik doğrulaması başarısız (401). Sunucudaki EVREN_API_KEY ortam değişkenini kontrol edin.';
+      return 'Yetkilendirme hatası (401). Sunucudaki EVREN_API_KEY veya GEMINI_API_KEY ortam değişkenini kontrol edin.';
     case 403:
-      return 'API erişim izni reddedildi (403). EVREN_API_KEY anahtarınızın yetkili ve aktif olduğundan emin olun.';
+      return 'API erişim izni yok (403). Seçili API anahtarınızın yetkili ve aktif olduğundan emin olun.';
     case 404:
       return isNonJson
         ? 'API uç noktası bulunamadı (404). Vercel dağıtımında /api/* sunucu fonksiyonlarının yüklendiğinden emin olun.'
-        : 'İstenen Gemini modeli veya API uç noktası bulunamadı (404).';
+        : 'Model veya endpoint bulunamadı (404). GEMINI_MODEL değerini kontrol edin.';
     case 405:
       return 'Bu API uç noktası gönderilen HTTP metodunu kabul etmiyor (405).';
     case 429:
-      return 'Çok fazla istek gönderildi veya API kota sınırına ulaşıldı (429). Lütfen kısa bir süre bekleyip tekrar deneyin.';
+      return 'İstek limiti aşıldı (429). Lütfen kısa bir süre bekleyip tekrar deneyin.';
     case 500:
     case 502:
     case 503:
     case 504:
-      return `Sunucu veya Gemini servisi şu anda yanıt veremiyor (${status}). Lütfen biraz sonra tekrar deneyin.`;
+      return `Sunucu hatası (${status}). Gemini servisi şu anda yanıt veremiyor; lütfen biraz sonra tekrar deneyin.`;
     default:
       return isNonJson
         ? `Sunucu beklenen JSON yerine geçersiz bir yanıt döndürdü (HTTP ${status}).`
@@ -138,12 +171,15 @@ export async function postJson<TResponse>(
   return body as TResponse;
 }
 
-export async function checkAiHealth(): Promise<AiHealthState> {
+export async function checkAiHealth(
+  keySource: ApiKeySource = 'auto'
+): Promise<AiHealthState> {
   const fallbackCheckedAt = new Date().toISOString();
+  const query = `?keySource=${encodeURIComponent(keySource)}`;
 
   let response: Response;
   try {
-    response = await fetch('/api/health/ai', {
+    response = await fetch(`/api/health/ai${query}`, {
       method: 'GET',
       headers: {
         Accept: 'application/json',
@@ -153,9 +189,12 @@ export async function checkAiHealth(): Promise<AiHealthState> {
   } catch {
     return {
       status: 'error',
-      model: 'gemini-helium',
+      model: 'gemini-2.5-flash',
       checkedAt: fallbackCheckedAt,
       message: 'Bağlantı testi sunucusuna ulaşılamadı. İnternet bağlantınızı kontrol edin.',
+      selectedKeySource: keySource,
+      activeKeySource: null,
+      availableKeys: null,
     };
   }
 
@@ -168,6 +207,9 @@ export async function checkAiHealth(): Promise<AiHealthState> {
       checkedAt?: unknown;
       message?: unknown;
       error?: unknown;
+      selectedKeySource?: unknown;
+      activeKeySource?: unknown;
+      availableKeys?: unknown;
     };
 
     const rawStatus = data.status;
@@ -184,7 +226,7 @@ export async function checkAiHealth(): Promise<AiHealthState> {
         : 'error';
 
     const model =
-      typeof data.model === 'string' && data.model.trim() ? data.model.trim() : 'gemini-helium';
+      typeof data.model === 'string' && data.model.trim() ? data.model.trim() : 'gemini-2.5-flash';
     const checkedAt =
       typeof data.checkedAt === 'string' && data.checkedAt.trim()
         ? data.checkedAt
@@ -196,11 +238,38 @@ export async function checkAiHealth(): Promise<AiHealthState> {
         ? data.error.trim()
         : getFallbackStatusMessage(response.status, false);
 
+    const selectedKeySource: ApiKeySource =
+      data.selectedKeySource === 'EVREN_API_KEY' ||
+      data.selectedKeySource === 'GEMINI_API_KEY' ||
+      data.selectedKeySource === 'auto'
+        ? data.selectedKeySource
+        : keySource;
+
+    const activeKeySource: ConcreteApiKeyName | null =
+      data.activeKeySource === 'EVREN_API_KEY' || data.activeKeySource === 'GEMINI_API_KEY'
+        ? data.activeKeySource
+        : null;
+
+    const rawAvail = data.availableKeys;
+    const availableKeys: AvailableKeyFlags | null =
+      rawAvail &&
+      typeof rawAvail === 'object' &&
+      typeof (rawAvail as Record<string, unknown>).EVREN_API_KEY === 'boolean' &&
+      typeof (rawAvail as Record<string, unknown>).GEMINI_API_KEY === 'boolean'
+        ? {
+            EVREN_API_KEY: (rawAvail as AvailableKeyFlags).EVREN_API_KEY,
+            GEMINI_API_KEY: (rawAvail as AvailableKeyFlags).GEMINI_API_KEY,
+          }
+        : null;
+
     return {
       status: normalizedStatus,
       model,
       checkedAt,
       message,
+      selectedKeySource,
+      activeKeySource,
+      availableKeys,
     };
   }
 
@@ -208,8 +277,11 @@ export async function checkAiHealth(): Promise<AiHealthState> {
   const isAuthError = response.status === 401 || response.status === 403;
   return {
     status: isAuthError ? 'unauthorized' : 'error',
-    model: 'gemini-helium',
+    model: 'gemini-2.5-flash',
     checkedAt: fallbackCheckedAt,
     message: getFallbackStatusMessage(response.status, true),
+    selectedKeySource: keySource,
+    activeKeySource: null,
+    availableKeys: null,
   };
 }
